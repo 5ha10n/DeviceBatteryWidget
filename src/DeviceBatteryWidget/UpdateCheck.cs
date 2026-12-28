@@ -70,14 +70,15 @@ internal static class UpdateChecker
     /// 最新リリースを確認する。例外は投げず、失敗時は Failed を返す。
     /// UI スレッドから呼んで await すれば、継続も UI スレッドに戻る。
     /// </summary>
-    public static async Task<UpdateCheckResult> CheckAsync(CancellationToken token)
+    public static async Task<UpdateCheckResult> CheckAsync(
+        CancellationToken token, string source = "手動")
     {
         try
         {
             using var response = await Http.GetAsync(LatestReleaseApiUrl, token);
             if (!response.IsSuccessStatusCode)
             {
-                Log.Debug($"アップデート確認: HTTP {(int)response.StatusCode} のため確認できず");
+                Log.Info($"アップデート確認（{source}）: HTTP {(int)response.StatusCode} のため確認できず");
                 return new UpdateCheckResult(UpdateStatus.Failed, null, null);
             }
 
@@ -128,7 +129,7 @@ internal static class UpdateChecker
 
             if (tag is null || ParseVersion(tag) is not { } latest)
             {
-                Log.Debug($"アップデート確認: タグを解釈できず（tag_name={tag ?? "なし"}）");
+                Log.Info($"アップデート確認（{source}）: タグを解釈できず（tag_name={tag ?? "なし"}）");
                 return new UpdateCheckResult(UpdateStatus.Failed, null, null);
             }
 
@@ -136,7 +137,7 @@ internal static class UpdateChecker
             var status = latest > Normalize(CurrentVersion)
                 ? UpdateStatus.UpdateAvailable
                 : UpdateStatus.UpToDate;
-            Log.Debug($"アップデート確認: 現在={CurrentVersionText} 最新={latestText} 結果={status}");
+            Log.Info($"アップデート確認（{source}）: 現在={CurrentVersionText} 最新={latestText} 結果={status}");
             return new UpdateCheckResult(
                 status, latestText,
                 string.IsNullOrEmpty(releaseUrl) ? ReleasesPageUrl : releaseUrl,
@@ -149,7 +150,7 @@ internal static class UpdateChecker
         }
         catch (Exception ex)
         {
-            Log.Debug("アップデート確認に失敗: " + ex.Message);
+            Log.Info($"アップデート確認（{source}）に失敗: " + ex.Message);
             return new UpdateCheckResult(UpdateStatus.Failed, null, null);
         }
     }

@@ -165,6 +165,14 @@ internal sealed class Settings
     public string? LastAutoUpdateAttemptVersion { get; set; }
 
     /// <summary>
+    /// 自動適用を試みた「現在バージョン->対象バージョン」の組。
+    /// 対象バージョンだけで記録すると、バージョンを下げたテスト用
+    /// ビルドなど現在バージョンが違う場合まで抑止されてしまうため、
+    /// 組で記録する。旧形式（対象のみ）の記録は抑止に使わない。
+    /// </summary>
+    public string? LastAutoUpdateAttemptKey { get; set; }
+
+    /// <summary>
     /// 既に通知した新しいバージョン（"1.3.0" 形式）。
     /// 同じバージョンで起動のたびに通知しないための記録。
     /// </summary>

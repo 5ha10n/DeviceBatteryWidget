@@ -86,6 +86,7 @@ internal sealed class WidgetForm : Form
     private bool _updateApplying;
     private bool _oldExeCleanupScheduled;
     private bool _startupUpdateCheckDone;
+    private readonly System.Windows.Forms.Timer _startupUpdateTimer = new();
     // アップデート通知バルーンのクリックで開くページと、
     // 直近のバルーンがアップデート通知だったかどうか
     // （低残量通知のクリックで誤って開かないため）。
@@ -216,6 +217,25 @@ internal sealed class WidgetForm : Form
             }
         };
         _systemTimer.Tick += (_, _) => SampleSystemUsage();
+        _startupUpdateTimer.Interval = 5000;
+        _startupUpdateTimer.Tick += async (_, _) =>
+        {
+            _startupUpdateTimer.Stop();
+            if (_exiting || _noPoll)
+            {
+                return;
+            }
+
+            // 手動確認などと重なっていたら捨てずに少し待って再試行する。
+            // 以前は重なった回がそのまま消え、起動時確認が二度と
+            // 走らないことがあった。
+            if (!await CheckForUpdatesAsync(manual: false))
+            {
+                Log.Info("アップデート確認（起動時）: 他の確認と重なったため10秒後に再試行します");
+                _startupUpdateTimer.Interval = 10000;
+                _startupUpdateTimer.Start();
+            }
+        };
     }
 
     private static double EffectiveOpacity(Settings settings)
@@ -730,27 +750,19 @@ internal sealed class WidgetForm : Form
         if (!_startupUpdateCheckDone)
         {
             _startupUpdateCheckDone = true;
-            if (_settings.CheckUpdatesOnStartup && !_noPoll)
+            if (_noPoll)
             {
-                _ = CheckForUpdatesOnStartupAsync();
+                Log.Info("アップデート確認（起動時）: --no-poll のため行いません");
             }
-        }
-    }
-
-    private async Task CheckForUpdatesOnStartupAsync()
-    {
-        try
-        {
-            await Task.Delay(TimeSpan.FromSeconds(5), _cts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-
-        if (!_exiting)
-        {
-            await CheckForUpdatesAsync(manual: false);
+            else if (!_settings.CheckUpdatesOnStartup)
+            {
+                Log.Info("アップデート確認（起動時）: 設定がオフのため行いません");
+            }
+            else
+            {
+                Log.Info("アップデート確認（起動時）: 5秒後に確認します");
+                _startupUpdateTimer.Start();
+            }
         }
     }
 
@@ -779,20 +791,21 @@ internal sealed class WidgetForm : Form
     /// 同じバージョンの自動適用は1回だけ試し、失敗しても起動のたびに
     /// 再試行しない（手動確認からは再試行できる）。
     /// </summary>
-    private async Task CheckForUpdatesAsync(bool manual)
+    private async Task<bool> CheckForUpdatesAsync(bool manual)
     {
         if (_updateChecking || _updateApplying || _exiting)
         {
-            return;
+            return false;
         }
 
         _updateChecking = true;
         try
         {
-            var result = await UpdateChecker.CheckAsync(_cts.Token);
+            var result = await UpdateChecker.CheckAsync(
+                _cts.Token, manual ? "手動" : "起動時");
             if (_exiting || IsDisposed)
             {
-                return;
+                return true;
             }
 
             switch (result.Status)
@@ -834,6 +847,8 @@ internal sealed class WidgetForm : Form
         {
             _updateChecking = false;
         }
+
+        return true;
     }
 
     private async Task HandleUpdateAvailableAsync(
@@ -883,7 +898,7 @@ internal sealed class WidgetForm : Form
 
         // 起動時: 自動適用できて、このバージョンをまだ試していない場合だけ適用する。
         if (canAutoApply
-            && _settings.LastAutoUpdateAttemptVersion != result.LatestVersion)
+            && _settings.LastAutoUpdateAttemptKey != AutoUpdateAttemptKey(result))
         {
             await ApplyUpdateAsync(result, manual: false);
             return;
@@ -901,7 +916,15 @@ internal sealed class WidgetForm : Form
             Log.Info($"アップデート通知: v{result.LatestVersion} " +
                      $"（現在 v{UpdateChecker.CurrentVersionText}、自動適用なし: {blockReason ?? "試行済み"}）");
         }
+        else
+        {
+            Log.Info($"アップデート確認（起動時）: v{result.LatestVersion} は" +
+                     $"通知済みのため再通知しません（自動適用なし: {blockReason ?? "試行済み"}）");
+        }
     }
+
+    private static string AutoUpdateAttemptKey(UpdateCheckResult result)
+        => $"{UpdateChecker.CurrentVersionText}->{result.LatestVersion}";
 
     /// <summary>
     /// 新版をダウンロード・検証し、置き換えて再起動する。
@@ -920,6 +943,7 @@ internal sealed class WidgetForm : Form
             // 試行記録を先に保存する。途中で落ちても同じバージョンを
             // 起動のたび自動再試行しないため。
             _settings.LastAutoUpdateAttemptVersion = result.LatestVersion;
+            _settings.LastAutoUpdateAttemptKey = AutoUpdateAttemptKey(result);
             _settings.LastNotifiedUpdateVersion = result.LatestVersion;
             _settings.Save();
             Log.Info($"自動アップデート開始: v{UpdateChecker.CurrentVersionText} " +
