@@ -36,6 +36,14 @@ internal sealed class WidgetForm : Form
     private readonly ToolStripMenuItem _menuClickThrough;
     private readonly Dictionary<string, bool> _lowNotified = new();
     private readonly System.Windows.Forms.Timer _pollTimer = new();
+    // 機器の接続・切断（WM_DEVICECHANGE）を検知して即座に取り直すための
+    // デバウンス用タイマー。接続時はイベントが何度も飛ぶため、最後の
+    // イベントから少し待って1回にまとめる。Bluetooth は残量プロパティが
+    // 接続から数秒遅れて付くことがあるため、追い取得も1回行う。
+    private readonly System.Windows.Forms.Timer _deviceChangeTimer = new();
+    private readonly System.Windows.Forms.Timer _deviceChangeFollowUpTimer = new();
+    private DateTime _lastDeviceChangePollUtc = DateTime.MinValue;
+    private readonly List<IntPtr> _deviceNotifyHandles = new();
     // CPU / GPU / メモリ使用率（既定オフ）。残量取得とは別に短い間隔で更新する。
     private readonly System.Windows.Forms.Timer _systemTimer = new();
     private readonly SystemMonitorSampler _systemSampler = new();
@@ -75,6 +83,8 @@ internal sealed class WidgetForm : Form
     private bool _firstPollDone;
     private bool _exiting;
     private bool _updateChecking;
+    private bool _updateApplying;
+    private bool _oldExeCleanupScheduled;
     private bool _startupUpdateCheckDone;
     // アップデート通知バルーンのクリックで開くページと、
     // 直近のバルーンがアップデート通知だったかどうか
@@ -82,6 +92,10 @@ internal sealed class WidgetForm : Form
     private string? _pendingUpdateUrl;
     private bool _lastBalloonWasUpdate;
     private SettingsForm? _settingsForm;
+    private HistoryForm? _historyForm;
+    // 残量履歴（ローカルファイルのみ）。取得のたびに記録し、
+    // 右クリックメニューの「残量履歴」でグラフ表示する。
+    private readonly BatteryHistoryStore _history = new();
 
     public WidgetForm(Settings settings, bool noPoll = false)
     {
@@ -138,6 +152,7 @@ internal sealed class WidgetForm : Form
         _menu = new ContextMenuStrip();
         _menu.Items.Add(_menuShowHide);
         _menu.Items.Add(new ToolStripMenuItem("今すぐ更新", null, (_, _) => RequestRefresh()));
+        _menu.Items.Add(new ToolStripMenuItem("残量履歴", null, (_, _) => OpenHistory()));
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(_menuTopMost);
         _menu.Items.Add(_menuClickThrough);
@@ -188,6 +203,18 @@ internal sealed class WidgetForm : Form
         // 行われて不安定になるため、ここでは開始しない。
         _pollTimer.Interval = 800; // 初回は少し待ってから
         _pollTimer.Tick += OnPollTimerTick;
+        _deviceChangeTimer.Interval = 1800;
+        _deviceChangeTimer.Tick += OnDeviceChangeTimerTick;
+        _deviceChangeFollowUpTimer.Interval = 6000;
+        _deviceChangeFollowUpTimer.Tick += (_, _) =>
+        {
+            _deviceChangeFollowUpTimer.Stop();
+            if (!_exiting && !_noPoll)
+            {
+                Log.Debug("機器変更の追い取得を行います");
+                RequestRefresh();
+            }
+        };
         _systemTimer.Tick += (_, _) => SampleSystemUsage();
     }
 
@@ -609,14 +636,30 @@ internal sealed class WidgetForm : Form
         _settingsForm.Show();
     }
 
-    private void ExitApp()
+    private void OpenHistory()
     {
-        Log.Info("終了メニューが選択されました");
+        if (_historyForm is { IsDisposed: false })
+        {
+            _historyForm.Activate();
+            return;
+        }
+
+        _historyForm = new HistoryForm(_history);
+        _historyForm.Show();
+    }
+
+    private void ExitApp(bool forUpdateRestart = false)
+    {
+        Log.Info(forUpdateRestart
+            ? "自動アップデートのため旧版を終了します"
+            : "終了メニューが選択されました");
         _exiting = true;
         PersistBounds();
         _settings.Visible = Visible;
         _settings.Save();
         _pollTimer.Stop();
+        _deviceChangeTimer.Stop();
+        _deviceChangeFollowUpTimer.Stop();
         _systemTimer.Stop();
         _cts.Cancel();
         _tray.Visible = false;
@@ -673,6 +716,15 @@ internal sealed class WidgetForm : Form
 
         UpdateSystemTimer();
 
+        // 自動アップデートで退避した旧 exe（.old）は、新版が正常に
+        // 表示できた後に消す。表示直後に消すと、万一この版が不安定な
+        // 場合に戻す手段が無くなるため少し待つ。
+        if (!_oldExeCleanupScheduled)
+        {
+            _oldExeCleanupScheduled = true;
+            _ = CleanupOldExeLaterAsync();
+        }
+
         // 起動時のアップデート確認は初回表示のときだけ、少し待ってから。
         // --no-poll（切り分け用）では通信も止める。
         if (!_startupUpdateCheckDone)
@@ -702,15 +754,34 @@ internal sealed class WidgetForm : Form
         }
     }
 
+    private async Task CleanupOldExeLaterAsync()
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(10), _cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (!_exiting && !_updateApplying)
+        {
+            AutoUpdater.CleanupOldExe();
+        }
+    }
+
     /// <summary>
-    /// アップデート確認。手動時は結果を必ずダイアログで知らせ、
-    /// 起動時は新しいバージョンがあり、まだ通知していない場合だけ
-    /// バルーン通知する（同じバージョンで繰り返し知らせない）。
-    /// ダウンロード自体は行わず、ページを開くところまで。
+    /// アップデート確認。手動時は結果を必ずダイアログで知らせる。
+    /// 自動適用がオンなら、新版をダウンロードして置き換え、再起動する
+    /// （手動時は適用前に確認する）。自動適用がオフ、または適用できない
+    /// 環境では、従来どおり通知してダウンロードページを開く。
+    /// 同じバージョンの自動適用は1回だけ試し、失敗しても起動のたびに
+    /// 再試行しない（手動確認からは再試行できる）。
     /// </summary>
     private async Task CheckForUpdatesAsync(bool manual)
     {
-        if (_updateChecking || _exiting)
+        if (_updateChecking || _updateApplying || _exiting)
         {
             return;
         }
@@ -728,35 +799,7 @@ internal sealed class WidgetForm : Form
             {
                 case UpdateStatus.UpdateAvailable:
                     _pendingUpdateUrl = result.ReleaseUrl;
-                    if (manual)
-                    {
-                        // 手動で知らせたバージョンは、起動時に改めて通知しない。
-                        _settings.LastNotifiedUpdateVersion = result.LatestVersion;
-                        _settings.Save();
-                        var answer = MessageBox.Show(
-                            $"新しいバージョン v{result.LatestVersion} が公開されています" +
-                            $"（現在 v{UpdateChecker.CurrentVersionText}）。\n" +
-                            "ダウンロードページを開きますか？",
-                            "DeviceBatteryWidget",
-                            MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                        if (answer == DialogResult.Yes)
-                        {
-                            UpdateChecker.OpenReleasesPage(result.ReleaseUrl);
-                        }
-                    }
-                    else if (_settings.LastNotifiedUpdateVersion != result.LatestVersion)
-                    {
-                        _settings.LastNotifiedUpdateVersion = result.LatestVersion;
-                        _settings.Save();
-                        _lastBalloonWasUpdate = true;
-                        _tray.ShowBalloonTip(10000, "アップデートがあります",
-                            $"DeviceBatteryWidget v{result.LatestVersion} が公開されています。" +
-                            "クリックでダウンロードページを開きます。",
-                            ToolTipIcon.Info);
-                        Log.Info($"アップデート通知: v{result.LatestVersion} " +
-                                 $"（現在 v{UpdateChecker.CurrentVersionText}）");
-                    }
-
+                    await HandleUpdateAvailableAsync(result, manual);
                     break;
 
                 case UpdateStatus.UpToDate:
@@ -790,6 +833,193 @@ internal sealed class WidgetForm : Form
         finally
         {
             _updateChecking = false;
+        }
+    }
+
+    private async Task HandleUpdateAvailableAsync(
+        UpdateCheckResult result, bool manual)
+    {
+        var blockReason = _settings.AutoApplyUpdates
+            ? AutoUpdater.GetBlockReason(result)
+            : "自動アップデートがオフです。";
+        var canAutoApply = blockReason is null;
+
+        if (manual)
+        {
+            // 手動で知らせたバージョンは、起動時に改めて通知しない。
+            _settings.LastNotifiedUpdateVersion = result.LatestVersion;
+            _settings.Save();
+
+            if (canAutoApply)
+            {
+                var answer = MessageBox.Show(
+                    $"新しいバージョン v{result.LatestVersion} が公開されています" +
+                    $"（現在 v{UpdateChecker.CurrentVersionText}）。\n" +
+                    "ダウンロードして自動で適用し、再起動しますか？",
+                    "DeviceBatteryWidget",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                if (answer == DialogResult.Yes)
+                {
+                    await ApplyUpdateAsync(result, manual: true);
+                }
+            }
+            else
+            {
+                var answer = MessageBox.Show(
+                    $"新しいバージョン v{result.LatestVersion} が公開されています" +
+                    $"（現在 v{UpdateChecker.CurrentVersionText}）。\n" +
+                    (blockReason is null ? "" : blockReason + "\n") +
+                    "ダウンロードページを開きますか？",
+                    "DeviceBatteryWidget",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                if (answer == DialogResult.Yes)
+                {
+                    UpdateChecker.OpenReleasesPage(result.ReleaseUrl);
+                }
+            }
+
+            return;
+        }
+
+        // 起動時: 自動適用できて、このバージョンをまだ試していない場合だけ適用する。
+        if (canAutoApply
+            && _settings.LastAutoUpdateAttemptVersion != result.LatestVersion)
+        {
+            await ApplyUpdateAsync(result, manual: false);
+            return;
+        }
+
+        if (_settings.LastNotifiedUpdateVersion != result.LatestVersion)
+        {
+            _settings.LastNotifiedUpdateVersion = result.LatestVersion;
+            _settings.Save();
+            _lastBalloonWasUpdate = true;
+            _tray.ShowBalloonTip(10000, "アップデートがあります",
+                $"DeviceBatteryWidget v{result.LatestVersion} が公開されています。" +
+                "クリックでダウンロードページを開きます。",
+                ToolTipIcon.Info);
+            Log.Info($"アップデート通知: v{result.LatestVersion} " +
+                     $"（現在 v{UpdateChecker.CurrentVersionText}、自動適用なし: {blockReason ?? "試行済み"}）");
+        }
+    }
+
+    /// <summary>
+    /// 新版をダウンロード・検証し、置き換えて再起動する。
+    /// 失敗した場合は旧版のまま続行し、通知（手動時はダイアログ）する。
+    /// </summary>
+    private async Task ApplyUpdateAsync(UpdateCheckResult result, bool manual)
+    {
+        if (_updateApplying || _exiting)
+        {
+            return;
+        }
+
+        _updateApplying = true;
+        try
+        {
+            // 試行記録を先に保存する。途中で落ちても同じバージョンを
+            // 起動のたび自動再試行しないため。
+            _settings.LastAutoUpdateAttemptVersion = result.LatestVersion;
+            _settings.LastNotifiedUpdateVersion = result.LatestVersion;
+            _settings.Save();
+            Log.Info($"自動アップデート開始: v{UpdateChecker.CurrentVersionText} " +
+                     $"-> v{result.LatestVersion}（手動={manual}）");
+
+            var download = await AutoUpdater.DownloadAndStageAsync(result, _cts.Token);
+            if (_exiting || IsDisposed)
+            {
+                return;
+            }
+
+            if (!download.Success)
+            {
+                NotifyUpdateFailure(result, manual, download.Error);
+                return;
+            }
+
+            _lastBalloonWasUpdate = false;
+            _tray.ShowBalloonTip(10000, "アップデートを適用します",
+                $"DeviceBatteryWidget v{result.LatestVersion} を適用して再起動します。",
+                ToolTipIcon.Info);
+            Log.Info("自動アップデート: 適用して再起動します");
+
+            // バルーンを見せるため少し待つ。この間にユーザーが終了したら
+            // 置き換えは行わない（.new は次回ダウンロード時に上書きされる）。
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(3), _cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            if (_exiting || IsDisposed)
+            {
+                return;
+            }
+
+            // ダウンロード中に自動適用がオフにされたら、起動時適用は中止する。
+            if (!manual && !_settings.AutoApplyUpdates)
+            {
+                Log.Info("自動アップデート: 設定がオフにされたため適用を中止しました");
+                return;
+            }
+
+            // 再起動後に位置・設定が戻るよう保存してから置き換える。
+            PersistBounds();
+            _settings.Visible = Visible;
+            _settings.Save();
+
+            var apply = AutoUpdater.ApplyStagedAndRestart(Log.Verbose, _noPoll);
+            if (!apply.Success)
+            {
+                NotifyUpdateFailure(result, manual, apply.Error);
+                return;
+            }
+
+            // 新版が Mutex 解放を待っているため、速やかに終了する。
+            ExitApp(forUpdateRestart: true);
+        }
+        catch (Exception ex)
+        {
+            Log.Info("自動アップデートでエラー: " + ex);
+            if (!_exiting && !IsDisposed)
+            {
+                NotifyUpdateFailure(result, manual, ex.Message);
+            }
+        }
+        finally
+        {
+            _updateApplying = false;
+        }
+    }
+
+    private void NotifyUpdateFailure(
+        UpdateCheckResult result, bool manual, string? error)
+    {
+        Log.Info($"自動アップデート失敗: v{result.LatestVersion} {error}");
+        _pendingUpdateUrl = result.ReleaseUrl;
+        if (manual)
+        {
+            var answer = MessageBox.Show(
+                "自動アップデートに失敗しました。\n" +
+                (error ?? "") + "\n" +
+                "ダウンロードページを開きますか？",
+                "DeviceBatteryWidget",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (answer == DialogResult.Yes)
+            {
+                UpdateChecker.OpenReleasesPage(result.ReleaseUrl);
+            }
+        }
+        else
+        {
+            _lastBalloonWasUpdate = true;
+            _tray.ShowBalloonTip(10000, "自動アップデートに失敗しました",
+                $"v{result.LatestVersion} への更新に失敗しました。" +
+                "クリックでダウンロードページを開きます。",
+                ToolTipIcon.Warning);
         }
     }
 
@@ -894,8 +1124,122 @@ internal sealed class WidgetForm : Form
         }
     }
 
+    // ---------- 機器の接続・切断検知 ----------
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        RegisterDeviceNotifications();
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        UnregisterDeviceNotifications();
+        base.OnHandleDestroyed(e);
+    }
+
+    /// <summary>
+    /// HID / USB デバイスインターフェースの到着・取り外し通知を登録する。
+    /// DBT_DEVNODES_CHANGED は登録なしでもトップレベルウィンドウに
+    /// ブロードキャストされる（Bluetooth 機器の接続・切断は主にこちらで
+    /// 拾える）が、インターフェース単位の通知も併せて受け取る。
+    /// ウィジェットはトレイに隠れてもハンドルが残るため、非表示中も届く。
+    /// </summary>
+    private void RegisterDeviceNotifications()
+    {
+        if (_noPoll || _deviceNotifyHandles.Count > 0)
+        {
+            return;
+        }
+
+        // GUID_DEVINTERFACE_HID / GUID_DEVINTERFACE_USB_DEVICE
+        Guid[] interfaceGuids =
+        {
+            new("4D1E55B2-F16F-11CF-88CB-001111000030"),
+            new("A5DCBF10-6530-11D2-901F-00C04FB951ED"),
+        };
+        foreach (var guid in interfaceGuids)
+        {
+            var filter = new Native.DevBroadcastDeviceInterface
+            {
+                DeviceType = Native.DbtDevtypDeviceInterface,
+                ClassGuid = guid,
+                Name = "\0",
+            };
+            filter.Size = Marshal.SizeOf<Native.DevBroadcastDeviceInterface>();
+            var handle = Native.RegisterDeviceNotification(
+                Handle, ref filter, Native.DeviceNotifyWindowHandle);
+            if (handle != IntPtr.Zero)
+            {
+                _deviceNotifyHandles.Add(handle);
+            }
+            else
+            {
+                Log.Debug($"機器変更通知の登録に失敗: {guid} " +
+                          $"error={Marshal.GetLastWin32Error()}");
+            }
+        }
+    }
+
+    private void UnregisterDeviceNotifications()
+    {
+        foreach (var handle in _deviceNotifyHandles)
+        {
+            Native.UnregisterDeviceNotification(handle);
+        }
+
+        _deviceNotifyHandles.Clear();
+    }
+
+    /// <summary>
+    /// 機器変更イベントを受けたときの処理。イベントは接続1回で何度も
+    /// 飛ぶため、最後のイベントから1.8秒待って再取得を1回にまとめる。
+    /// </summary>
+    private void OnDeviceChanged(int eventType)
+    {
+        if (_exiting || _noPoll)
+        {
+            return;
+        }
+
+        Log.Debug($"機器変更を検知 (event=0x{eventType:X4})、再取得を予約します");
+        _deviceChangeTimer.Stop();
+        _deviceChangeTimer.Start();
+    }
+
+    private void OnDeviceChangeTimerTick(object? sender, EventArgs e)
+    {
+        _deviceChangeTimer.Stop();
+        if (_exiting || _noPoll)
+        {
+            return;
+        }
+
+        // 無関係な USB イベントが続いても再取得を連発しないよう、
+        // イベント起点の取得は最低5秒空ける。
+        var sinceLast = DateTime.UtcNow - _lastDeviceChangePollUtc;
+        if (sinceLast < TimeSpan.FromSeconds(5))
+        {
+            _deviceChangeTimer.Interval =
+                Math.Max(200, (int)(TimeSpan.FromSeconds(5) - sinceLast).TotalMilliseconds);
+            _deviceChangeTimer.Start();
+            return;
+        }
+
+        _deviceChangeTimer.Interval = 1800;
+        _lastDeviceChangePollUtc = DateTime.UtcNow;
+        Log.Debug("機器変更による再取得を行います");
+        // 取得中なら RequestRefresh 側で終了直後の再取得にまとめられる。
+        RequestRefresh();
+        // Bluetooth の残量プロパティや HID の列挙が遅れて安定する
+        // 場合に備え、6秒後にもう1回取り直す。
+        _deviceChangeFollowUpTimer.Stop();
+        _deviceChangeFollowUpTimer.Start();
+    }
+
     protected override void WndProc(ref Message m)
     {
+        const int wmDeviceChange = 0x0219;
         const int wmNcHitTest = 0x0084;
         const int wmNcRButtonUp = 0x00A5;
         const int wmExitSizeMove = 0x0232;
@@ -905,6 +1249,19 @@ internal sealed class WidgetForm : Form
 
         switch (m.Msg)
         {
+            case wmDeviceChange:
+            {
+                // DBT_DEVNODES_CHANGED / DBT_DEVICEARRIVAL /
+                // DBT_DEVICEREMOVECOMPLETE のいずれかで再取得を予約する。
+                var eventType = m.WParam.ToInt64();
+                if (eventType is 0x0007 or 0x8000 or 0x8004)
+                {
+                    OnDeviceChanged((int)eventType);
+                }
+
+                break;
+            }
+
             case wmNcHitTest:
                 if (_settings.ClickThrough)
                 {
@@ -1111,6 +1468,7 @@ internal sealed class WidgetForm : Form
             ShowBluetooth = settings.ShowBluetooth;
             NotifyLowBattery = settings.NotifyLowBattery;
             LowBatteryThreshold = settings.LowBatteryThreshold;
+            RecordHistory = settings.RecordBatteryHistory;
         }
 
         public bool ShowInzone { get; }
@@ -1122,6 +1480,7 @@ internal sealed class WidgetForm : Form
         public bool ShowBluetooth { get; }
         public bool NotifyLowBattery { get; }
         public int LowBatteryThreshold { get; }
+        public bool RecordHistory { get; }
     }
 
     /// <summary>1回の取得ラウンドの結果置き場（UIスレッドでのみ触る）。</summary>
@@ -1207,6 +1566,25 @@ internal sealed class WidgetForm : Form
                         }
 
                         AfterDevicePoll(snapshot, results);
+                        if (snapshot.RecordHistory)
+                        {
+                            if (inzone.Left is { } left)
+                            {
+                                _history.Record("INZONE L", left, charging: false);
+                            }
+
+                            if (inzone.Right is { } right)
+                            {
+                                _history.Record("INZONE R", right, charging: false);
+                            }
+
+                            if (inzone.Case is { } casePercent)
+                            {
+                                _history.Record("INZONE ケース", casePercent,
+                                    charging: false);
+                            }
+                        }
+
                         if (_settings.ShowInzone)
                         {
                             CheckInzoneLowBattery(snapshot, inzone);
@@ -1229,6 +1607,7 @@ internal sealed class WidgetForm : Form
                         }
 
                         AfterDevicePoll(snapshot, results);
+                        RecordMouseHistory(snapshot, "Maya X", maya);
                         if (_settings.ShowMayaX)
                         {
                             CheckMouseLowBattery(snapshot, "Maya X", maya);
@@ -1252,6 +1631,7 @@ internal sealed class WidgetForm : Form
                         }
 
                         AfterDevicePoll(snapshot, results);
+                        RecordMouseHistory(snapshot, "Scimitar", scimitar);
                         if (_settings.ShowScimitar)
                         {
                             CheckMouseLowBattery(snapshot, "Scimitar", scimitar);
@@ -1277,6 +1657,7 @@ internal sealed class WidgetForm : Form
                         }
 
                         AfterDevicePoll(snapshot, results);
+                        RecordMouseHistory(snapshot, "Rival 3", rival3);
                         if (_settings.ShowRival3)
                         {
                             CheckMouseLowBattery(snapshot, "Rival 3 Wireless", rival3);
@@ -1323,6 +1704,13 @@ internal sealed class WidgetForm : Form
                         }
 
                         AfterDevicePoll(snapshot, results);
+                        if (snapshot.RecordHistory
+                            && dualSense.Percent is { } dualSensePercent)
+                        {
+                            _history.Record("DualSense", dualSensePercent,
+                                dualSense.Charging);
+                        }
+
                         if (snapshot.NotifyLowBattery && _settings.ShowDualSense)
                         {
                             CheckOne(snapshot, "DualSense", dualSense.Percent,
@@ -1349,6 +1737,15 @@ internal sealed class WidgetForm : Form
                         }
 
                         AfterDevicePoll(snapshot, results);
+                        if (snapshot.RecordHistory)
+                        {
+                            foreach (var device in bluetooth.Devices)
+                            {
+                                _history.Record(device.Name, device.Percent,
+                                    charging: false);
+                            }
+                        }
+
                         if (_settings.ShowBluetooth)
                         {
                             CheckBluetoothLowBattery(snapshot, bluetooth);
@@ -1429,6 +1826,16 @@ internal sealed class WidgetForm : Form
         }
         Invalidate();
         UpdateTrayText(snapshot, results);
+    }
+
+    /// <summary>マウスの残量を履歴に記録する（Xbox は4段階のため記録しない）。</summary>
+    private void RecordMouseHistory(
+        PollSettings snapshot, string name, MouseReading reading)
+    {
+        if (snapshot.RecordHistory && reading.Percent is { } percent)
+        {
+            _history.Record(name, percent, reading.Charging);
+        }
     }
 
     private async Task<InzoneReading> PollInzoneAsync()
@@ -1814,6 +2221,8 @@ internal sealed class WidgetForm : Form
         if (disposing)
         {
             _pollTimer.Dispose();
+            _deviceChangeTimer.Dispose();
+            _deviceChangeFollowUpTimer.Dispose();
             _systemTimer.Dispose();
             _systemSampler.Dispose();
             _cts.Dispose();
@@ -1853,6 +2262,30 @@ internal sealed class WidgetForm : Form
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        public const int DbtDevtypDeviceInterface = 5;
+        public const int DeviceNotifyWindowHandle = 0;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct DevBroadcastDeviceInterface
+        {
+            public int Size;
+            public int DeviceType;
+            public int Reserved;
+            public Guid ClassGuid;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 1)]
+            public string Name;
+        }
+
+        [DllImport("user32.dll", EntryPoint = "RegisterDeviceNotificationW",
+            SetLastError = true)]
+        public static extern IntPtr RegisterDeviceNotification(
+            IntPtr hRecipient, ref DevBroadcastDeviceInterface notificationFilter,
+            int flags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool UnregisterDeviceNotification(IntPtr handle);
 
         [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]

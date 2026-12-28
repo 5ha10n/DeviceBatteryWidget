@@ -35,10 +35,28 @@ internal static class Program
             e.SetObserved();
         };
 
+        // 自動アップデート直後の新版は、旧版が終了して Mutex を
+        // 解放するまで待つ（待たないと二重起動と判定されてしまう）。
+        var afterUpdate = args.Contains("--after-update",
+            StringComparer.OrdinalIgnoreCase);
+
         // 二重起動防止
-        using var mutex = new Mutex(initiallyOwned: true,
-            @"Local\DeviceBatteryWidget", out var createdNew);
-        if (!createdNew)
+        using var mutex = new Mutex(initiallyOwned: false,
+            @"Local\DeviceBatteryWidget");
+        bool acquired;
+        try
+        {
+            acquired = mutex.WaitOne(afterUpdate
+                ? TimeSpan.FromSeconds(30)
+                : TimeSpan.Zero);
+        }
+        catch (AbandonedMutexException)
+        {
+            // 旧プロセスが解放せず終了した場合。所有権は取得できている。
+            acquired = true;
+        }
+
+        if (!acquired)
         {
             Log.Info("既に起動中のため、この起動は終了します");
             MessageBox.Show("DeviceBatteryWidget は既に起動しています。\nタスクトレイのアイコンを確認してください。",
@@ -54,7 +72,8 @@ internal static class Program
 
             Log.Info($"DeviceBatteryWidget v{UpdateChecker.CurrentVersionText} 起動"
                      + (Log.Verbose ? "（verbose）" : "")
-                     + (noPoll ? "（--no-poll: 残量取得なし）" : ""));
+                     + (noPoll ? "（--no-poll: 残量取得なし）" : "")
+                     + (afterUpdate ? "（自動アップデート後の再起動）" : ""));
             var settings = Settings.Load();
             Log.Info($"設定: 最前面={settings.AlwaysOnTop} クリック透過={settings.ClickThrough} " +
                      $"不透明度={settings.OpacityPercent}% 文字={settings.FontSize}px " +

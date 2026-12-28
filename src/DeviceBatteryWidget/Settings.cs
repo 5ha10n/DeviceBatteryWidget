@@ -128,6 +128,14 @@ internal sealed class Settings
     /// <summary>使用率の更新間隔（秒）。1 / 2 / 5 のいずれか（既定 2）。</summary>
     public int SystemMonitorIntervalSeconds { get; set; } = 2;
 
+    /// <summary>
+    /// 残量履歴を記録するか（既定 ON。グラフを開いたときに
+    /// 既にデータがあるようにするため）。
+    /// 記録は %AppData%\DeviceBatteryWidget\history.tsv への
+    /// ローカル保存のみで、外部送信はしない。30日分を保持する。
+    /// </summary>
+    public bool RecordBatteryHistory { get; set; } = true;
+
     /// <summary>低残量通知を使うか。</summary>
     public bool NotifyLowBattery { get; set; } = true;
 
@@ -136,10 +144,25 @@ internal sealed class Settings
 
     /// <summary>
     /// 起動時に新しいバージョンが公開されていないか確認するか（既定 ON）。
-    /// 確認は GitHub の最新リリース情報への問い合わせのみで、
-    /// 自動ダウンロードはしない。手動確認はメニューからいつでも可能。
+    /// 確認は GitHub の最新リリース情報への問い合わせのみ。
+    /// 手動確認はメニューからいつでも可能。
     /// </summary>
     public bool CheckUpdatesOnStartup { get; set; } = true;
+
+    /// <summary>
+    /// 新しいバージョンが見つかったときに自動でダウンロードし、
+    /// exe を置き換えて再起動するか（既定 ON）。
+    /// オフの場合は通知のみで、ダウンロードページを開く従来動作になる。
+    /// 置き換えに失敗した場合は旧 exe のまま動作を続ける。
+    /// </summary>
+    public bool AutoApplyUpdates { get; set; } = true;
+
+    /// <summary>
+    /// 自動適用を試みたバージョン（"1.4.0" 形式）。
+    /// 失敗時に起動のたび再試行してループしないよう、同じバージョンは
+    /// 自動では1回だけ試す。手動確認からの適用は再試行できる。
+    /// </summary>
+    public string? LastAutoUpdateAttemptVersion { get; set; }
 
     /// <summary>
     /// 既に通知した新しいバージョン（"1.3.0" 形式）。

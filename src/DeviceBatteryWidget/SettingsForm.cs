@@ -119,6 +119,12 @@ internal sealed class SettingsForm : Form
         AddCheckBox(actionGrid, "起動時にアップデートを確認する",
             settings.CheckUpdatesOnStartup,
             v => settings.CheckUpdatesOnStartup = v);
+        AddCheckBox(actionGrid, "残量履歴を記録する",
+            settings.RecordBatteryHistory,
+            v => settings.RecordBatteryHistory = v);
+        AddCheckBox(actionGrid, "アップデートを自動で適用する",
+            settings.AutoApplyUpdates,
+            v => settings.AutoApplyUpdates = v);
 
         AddSlider(layout, "背景の不透明度", settings.OpacityPercent, 10, 100, "%",
             v => settings.OpacityPercent = v);
@@ -131,10 +137,11 @@ internal sealed class SettingsForm : Form
         {
             Text = "・ウィジェットはドラッグで移動、右下ドラッグでサイズ変更できます。\n" +
                    "・クリック透過中はトレイアイコンのメニューから操作してください。\n" +
-                   "・設定は %AppData%\\DeviceBatteryWidget\\settings.json に保存されます。",
+                   "・設定は %AppData%\\DeviceBatteryWidget\\settings.json に保存されます。\n" +
+                   "・自動アップデート適用時は、ダウンロード後に再起動します。",
             AutoSize = false,
             Dock = DockStyle.Fill,
-            Height = 54,
+            Height = 72,
             ForeColor = Color.DimGray,
             Margin = new Padding(0, 12, 0, 0),
         };
