@@ -11,7 +11,9 @@ internal sealed record HidDevice(
     int OutputLength,
     int FeatureLength,
     ushort UsagePage,
-    ushort Usage)
+    ushort Usage,
+    int VendorId = 0,
+    int ProductId = 0)
 {
     /// <summary>共有読み書きで開く（ベンダーソフト等と共存するため）。</summary>
     public FileStream OpenStream(bool readWrite)
@@ -52,14 +54,16 @@ internal sealed class HidReportSession : IDisposable
     private readonly int _outputLength;
     private bool _disposed;
 
-    private HidReportSession(SafeFileHandle handle, HidDevice device)
+    private HidReportSession(SafeFileHandle handle, HidDevice device, int minInputLength = 0)
     {
         _handle = handle;
-        _inputLength = Math.Max(1, device.InputLength);
+        // caps の入力長が短い機器でも、後から長いレポートが来る場合がある
+        // （DualSense Bluetooth のフルレポート等）ため下限を指定できる。
+        _inputLength = Math.Max(1, Math.Max(device.InputLength, minInputLength));
         _outputLength = Math.Max(1, device.OutputLength);
     }
 
-    public static bool TryOpen(HidDevice device, out HidReportSession? session, out int error)
+    public static bool TryOpen(HidDevice device, out HidReportSession? session, out int error, int minInputLength = 0)
     {
         var handle = Native.CreateFile(
             device.Path,
@@ -78,7 +82,7 @@ internal sealed class HidReportSession : IDisposable
         }
 
         error = 0;
-        session = new HidReportSession(handle, device);
+        session = new HidReportSession(handle, device, minInputLength);
         return true;
     }
 
@@ -242,19 +246,41 @@ internal static class Hid
                     }
 
                     var path = Marshal.PtrToStringUni(IntPtr.Add(buffer, sizeof(uint)));
-                    if (string.IsNullOrWhiteSpace(path) || !Matches(path, vendorId, productId))
+                    if (string.IsNullOrWhiteSpace(path))
                     {
                         continue;
                     }
 
-                    var caps = GetCaps(path);
+                    // VID/PID はパス文字列ではなく HidD_GetAttributes で判定する。
+                    // パス形式は接続方式で違い、USB は vid_054c&pid_0ce6、
+                    // Bluetooth は vid&0002054c_pid&0ce6 のようになるため、
+                    // 文字列一致だけだと Bluetooth 機器を取りこぼす。
+                    // パスから読める場合は先に絞り込み、関係ない機器を開かない。
+                    // 読めない場合だけ属性取得で判定する。
+                    if (TryParseIdsFromPath(path, out var pathVid, out var pathPid)
+                        && (pathVid != vendorId
+                            || (productId is { } wantPid && pathPid != 0 && pathPid != wantPid)))
+                    {
+                        continue;
+                    }
+
+                    var info = GetInfo(path);
+                    var vid = info.VendorId != 0 ? info.VendorId : pathVid;
+                    var pid = info.ProductId != 0 ? info.ProductId : pathPid;
+                    if (vid != vendorId || (productId is { } want && pid != want))
+                    {
+                        continue;
+                    }
+
                     result.Add(new HidDevice(
                         path,
-                        caps.InputLength,
-                        caps.OutputLength,
-                        caps.FeatureLength,
-                        caps.UsagePage,
-                        caps.Usage));
+                        info.Caps.InputLength,
+                        info.Caps.OutputLength,
+                        info.Caps.FeatureLength,
+                        info.Caps.UsagePage,
+                        info.Caps.Usage,
+                        vid,
+                        pid));
                 }
                 finally
                 {
@@ -327,46 +353,110 @@ internal static class Hid
         return handle;
     }
 
-    private static bool Matches(string path, int vendorId, int? productId)
+    /// <summary>
+    /// パス文字列から VID/PID を拾うフォールバック。
+    /// USB: vid_054c&pid_0ce6 / Bluetooth: vid&0002054c_pid&0ce6
+    /// （vid& の後ろ4桁は ID の出所で、0002=USB-IF、0001=Bluetooth SIG）。
+    /// </summary>
+    private static bool TryParseIdsFromPath(string path, out int vendorId, out int productId)
     {
-        var needle = productId is { } pid
-            ? $"vid_{vendorId:x4}&pid_{pid:x4}"
-            : $"vid_{vendorId:x4}&";
-        return path.Contains(needle, StringComparison.OrdinalIgnoreCase);
+        vendorId = 0;
+        productId = 0;
+        var lower = path.ToLowerInvariant();
+
+        var vidIndex = lower.IndexOf("vid_", StringComparison.Ordinal);
+        if (vidIndex >= 0 && TryParseHex(lower, vidIndex + 4, 4, out vendorId))
+        {
+            var pidIndex = lower.IndexOf("pid_", StringComparison.Ordinal);
+            if (pidIndex >= 0)
+            {
+                TryParseHex(lower, pidIndex + 4, 4, out productId);
+            }
+
+            return vendorId != 0;
+        }
+
+        vidIndex = lower.IndexOf("vid&", StringComparison.Ordinal);
+        if (vidIndex >= 0 && TryParseHex(lower, vidIndex + 8, 4, out vendorId))
+        {
+            var pidIndex = lower.IndexOf("pid&", StringComparison.Ordinal);
+            if (pidIndex >= 0)
+            {
+                TryParseHex(lower, pidIndex + 4, 4, out productId);
+            }
+
+            return vendorId != 0;
+        }
+
+        return false;
+    }
+
+    private static bool TryParseHex(string text, int start, int length, out int value)
+    {
+        value = 0;
+        if (start < 0 || start + length > text.Length)
+        {
+            return false;
+        }
+
+        return int.TryParse(
+            text.AsSpan(start, length),
+            System.Globalization.NumberStyles.HexNumber,
+            null,
+            out value);
     }
 
     private readonly record struct Caps(
         int InputLength, int OutputLength, int FeatureLength, ushort UsagePage, ushort Usage);
 
-    private static Caps GetCaps(string path)
+    private readonly record struct DeviceInfo(int VendorId, int ProductId, Caps Caps);
+
+    private static DeviceInfo GetInfo(string path)
     {
         using var handle = Native.CreateFile(
             path, 0, Native.ShareRead | Native.ShareWrite,
             IntPtr.Zero, Native.OpenExisting, Native.AttrNormal, IntPtr.Zero);
-        if (handle.IsInvalid || !Native.HidD_GetPreparsedData(handle, out var preparsed))
+        if (handle.IsInvalid)
         {
             return default;
         }
 
-        try
+        var vendorId = 0;
+        var productId = 0;
+        var attributes = new Native.HiddAttributes
         {
-            if (Native.HidP_GetCaps(preparsed, out var caps) != 0x00110000)
-            {
-                return default;
-            }
+            Size = (uint)Marshal.SizeOf<Native.HiddAttributes>(),
+        };
+        if (Native.HidD_GetAttributes(handle, ref attributes))
+        {
+            vendorId = attributes.VendorId;
+            productId = attributes.ProductId;
+        }
 
-            return new Caps(
-                caps.InputReportByteLength,
-                caps.OutputReportByteLength,
-                caps.FeatureReportByteLength,
-                caps.UsagePage,
-                caps.Usage);
-        }
-        finally
+        var caps = default(Caps);
+        if (Native.HidD_GetPreparsedData(handle, out var preparsed))
         {
-            _ = Native.HidD_FreePreparsedData(preparsed);
+            try
+            {
+                if (Native.HidP_GetCaps(preparsed, out var raw) == 0x00110000)
+                {
+                    caps = new Caps(
+                        raw.InputReportByteLength,
+                        raw.OutputReportByteLength,
+                        raw.FeatureReportByteLength,
+                        raw.UsagePage,
+                        raw.Usage);
+                }
+            }
+            finally
+            {
+                _ = Native.HidD_FreePreparsedData(preparsed);
+            }
         }
+
+        return new DeviceInfo(vendorId, productId, caps);
     }
+
 }
 
 internal static class Native
@@ -423,8 +513,20 @@ internal static class Native
         public ushort NumberFeatureDataIndices;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HiddAttributes
+    {
+        public uint Size;
+        public ushort VendorId;
+        public ushort ProductId;
+        public ushort VersionNumber;
+    }
+
     [DllImport("hid.dll")]
     public static extern void HidD_GetHidGuid(out Guid hidGuid);
+
+    [DllImport("hid.dll", SetLastError = true)]
+    public static extern bool HidD_GetAttributes(SafeFileHandle device, ref HiddAttributes attributes);
 
     [DllImport("hid.dll", SetLastError = true)]
     public static extern bool HidD_GetPreparsedData(SafeFileHandle device, out IntPtr preparsedData);

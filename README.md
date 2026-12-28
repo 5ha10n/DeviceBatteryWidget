@@ -38,7 +38,7 @@ GPU    ▓▓▓▓▓▓▓░░░ 71%
 | Maya X | 表示 | |
 | Corsair Scimitar Elite Wireless SE | 表示 | |
 | Bluetooth機器 | 表示 | Windows に残量を報告する機器が対象（詳細は下記） |
-| DualSense / DualSense Edge（PS5） | 非表示 | 有線は実機確認済み、Bluetooth接続は未確認 |
+| DualSense / DualSense Edge（PS5） | 非表示 | 有線・Bluetooth接続とも実機確認済み |
 | SteelSeries Rival 3 Wireless（Gen 2 / Gen 1） | 非表示 | 実験的対応・実機未検証。2.4GHz接続時のみ |
 | Xbox コントローラー | 非表示 | 実験的対応・実機未検証。残量は 4 段階表示 |
 
@@ -57,7 +57,7 @@ Windows の設定画面で残量 % が表示される Bluetooth 機器（ヘッ�
 
 ### DualSense / DualSense Edge について
 
-- 有線（USB）接続では実機で表示を確認済みです。Bluetooth接続にも対応する作りですが、そちらは未確認です。
+- 有線（USB）接続、Bluetooth接続のどちらでも実機で表示を確認済みです。充電中の表示にも対応しています。
 - 残量は 10% 刻みの目安表示です。
 - Bluetooth接続時は、残量を含むフルレポートへコントローラーを切り替えます。
   この切り替えは他のアプリにも影響し、古いゲームなどが入力を認識しなくなる場合があります。

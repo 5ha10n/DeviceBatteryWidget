@@ -196,10 +196,15 @@ internal sealed class DualSensePoller
             {
                 foreach (var device in Hid.Enumerate(VendorId, pid))
                 {
-                    // ゲームパッドのコレクションだけ対象にする
-                    // （USB接続時のオーディオ等のインターフェースには触らない）。
-                    if (device.UsagePage == 0x01 && device.Usage == 0x05
-                        && device.InputLength >= 10)
+                    Log.Debug(
+                        $"DualSense HID候補確認: vid={device.VendorId:X4} pid={device.ProductId:X4} " +
+                        $"usagePage={device.UsagePage:X2} usage={device.Usage:X2} " +
+                        $"in={device.InputLength} out={device.OutputLength} feat={device.FeatureLength} " +
+                        $"path={device.Path}");
+                    // ゲームパッドのコレクションを優先するが、Bluetooth 接続では
+                    // usage やレポート長が USB と違う場合があるため、入力レポートを
+                    // 持つものは候補に残し、レポート内容の検証で弾く。
+                    if (device.InputLength >= 10)
                     {
                         candidates.Add(device);
                     }
@@ -211,8 +216,18 @@ internal sealed class DualSensePoller
             }
         }
 
+        // 前回読めたもの > ゲームパッドコレクション > 入力レポートが長いもの。
         candidates.Sort((a, b) =>
-            (b.Path == _lastGoodPath).CompareTo(a.Path == _lastGoodPath));
+        {
+            var byLastGood = (b.Path == _lastGoodPath).CompareTo(a.Path == _lastGoodPath);
+            if (byLastGood != 0)
+            {
+                return byLastGood;
+            }
+
+            var byGamepad = IsGamepad(b).CompareTo(IsGamepad(a));
+            return byGamepad != 0 ? byGamepad : b.InputLength.CompareTo(a.InputLength);
+        });
         Log.Debug($"DualSense 候補: {candidates.Count}件 " +
                   string.Join(", ", candidates.Select(d =>
                       $"in={d.InputLength} feat={d.FeatureLength}")));
@@ -236,6 +251,9 @@ internal sealed class DualSensePoller
 
         return NoReading(candidates.Count > 0, sawConnectedNoValue, lastError);
     }
+
+    private static bool IsGamepad(HidDevice device)
+        => device.UsagePage == 0x01 && device.Usage == 0x05;
 
     private ControllerReading NoReading(bool found, bool connectedNoValue, string? error)
     {
@@ -271,9 +289,11 @@ internal sealed class DualSensePoller
         connectedNoValue = false;
         error = null;
 
-        if (!HidReportSession.TryOpen(device, out var session, out var openError)
+        // Bluetooth フルレポート（78バイト）が収まるバッファを確保する。
+        if (!HidReportSession.TryOpen(device, out var session, out var openError, minInputLength: 78)
             || session is null)
         {
+            Log.Debug($"DualSense HIDを開けません: Win32 {openError} path={device.Path}");
             error = $"HIDを開けませんでした (Win32 {openError})";
             return null;
         }
@@ -368,6 +388,7 @@ internal sealed class DualSensePoller
         }
         else
         {
+            Log.Debug($"DualSense 想定外レポート: id={report[0]:X2} len={report.Length}");
             return false;
         }
 
@@ -408,7 +429,9 @@ internal sealed class DualSensePoller
     /// </summary>
     private static bool TryEnableFullReports(HidDevice device)
     {
-        var length = Math.Max(device.FeatureLength, 41);
+        // HidD_GetFeature は caps のフィーチャーレポート長ちょうどの
+        // バッファを要求するため、取れている場合はその長さを使う。
+        var length = device.FeatureLength > 0 ? device.FeatureLength : 41;
         var buffer = new byte[length];
         buffer[0] = 0x05;
         if (Hid.TryGetFeature(device.Path, buffer, out var error))
