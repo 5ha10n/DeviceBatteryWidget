@@ -157,7 +157,7 @@ internal sealed class XboxPoller
 }
 
 /// <summary>
-/// Sony DualSense / DualSense Edge（実験的対応・実機未検証）。
+/// Sony DualSense / DualSense Edge（有線接続は実機確認済み、Bluetooth 接続は未確認）。
 /// VID 054C、PID 0CE6（DualSense）/ 0DF2（Edge）。
 ///
 /// 残量は通常の入力レポートに含まれる（公開情報: Linux hid-playstation 等）。

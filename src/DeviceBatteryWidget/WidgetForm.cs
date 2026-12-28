@@ -36,6 +36,12 @@ internal sealed class WidgetForm : Form
     private readonly ToolStripMenuItem _menuClickThrough;
     private readonly Dictionary<string, bool> _lowNotified = new();
     private readonly System.Windows.Forms.Timer _pollTimer = new();
+    // CPU / GPU / メモリ使用率（既定オフ）。残量取得とは別に短い間隔で更新する。
+    private readonly System.Windows.Forms.Timer _systemTimer = new();
+    private readonly SystemMonitorSampler _systemSampler = new();
+    private SystemUsage? _systemUsage;
+    private bool _systemSampling;
+    private bool _systemTimerActive;
 
     // 機器ごとの表示行。表示するかどうかは設定（ShowInzone 等）で決まる。
     private (string Text, Color Color) _inzoneLine = ("INZONE  取得中…", Color.Gray);
@@ -92,7 +98,11 @@ internal sealed class WidgetForm : Form
             _bluetoothLines = new() { ("Bluetooth  取得停止中", Color.Gray) };
         }
 
-        _lastVisibleRowCount = VisibleRowCount();
+        // 保存した高さが何行ぶんだったかを基準にする。未記録なら
+        // 表示オンの機器数から見積もる（旧バージョンからの移行時）。
+        _lastVisibleRowCount = settings.SavedRowCount > 0
+            ? settings.SavedRowCount
+            : SelectedRowEstimate();
         _lastDeviceVisibilityFlags = DeviceVisibilityFlags();
 
         FormBorderStyle = FormBorderStyle.None;
@@ -167,6 +177,7 @@ internal sealed class WidgetForm : Form
         // 行われて不安定になるため、ここでは開始しない。
         _pollTimer.Interval = 800; // 初回は少し待ってから
         _pollTimer.Tick += OnPollTimerTick;
+        _systemTimer.Tick += (_, _) => SampleSystemUsage();
     }
 
     private static double EffectiveOpacity(Settings settings)
@@ -214,8 +225,101 @@ internal sealed class WidgetForm : Form
         TopMost = _settings.AlwaysOnTop;
         Opacity = EffectiveOpacity(_settings);
         ApplyClickThroughStyle();
+        UpdateSystemTimer();
         AdjustHeightForRowCount();
         Invalidate();
+    }
+
+    /// <summary>使用率セクションを表示する状態か（マスター＋項目が1つ以上）。</summary>
+    private bool SystemSectionVisible =>
+        _settings.ShowSystemMonitor
+        && (_settings.ShowCpuUsage || _settings.ShowGpuUsage
+            || _settings.ShowMemoryUsage);
+
+    /// <summary>
+    /// 使用率タイマーの開始・停止・間隔変更を設定に合わせる。
+    /// セクションがオフ、ウィジェットが隠れている、--no-poll の間は止める
+    /// （見えていない間の取得で CPU を使わないため）。
+    /// オンにした直後は次のタイマーを待たずに1回取得する。
+    /// </summary>
+    private void UpdateSystemTimer()
+    {
+        var shouldRun = SystemSectionVisible && Visible && !_noPoll && !_exiting;
+        _systemTimer.Interval =
+            Math.Clamp(_settings.SystemMonitorIntervalSeconds, 1, 5) * 1000;
+        if (shouldRun && !_systemTimerActive)
+        {
+            _systemTimerActive = true;
+            _systemTimer.Start();
+            SampleSystemUsage();
+            // CPU / GPU は差分・2回目の収集で値が出るため、
+            // オン直後だけ短い間隔で追い取得して「--」の時間を短くする。
+            _ = DelayedSystemSampleAsync();
+        }
+        else if (!shouldRun && _systemTimerActive)
+        {
+            _systemTimerActive = false;
+            _systemTimer.Stop();
+        }
+    }
+
+    private async Task DelayedSystemSampleAsync()
+    {
+        try
+        {
+            await Task.Delay(700, _cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (_systemTimerActive && !_exiting)
+        {
+            SampleSystemUsage();
+        }
+    }
+
+    /// <summary>
+    /// 使用率を1回取得して表示へ反映する。取得自体はバックグラウンドで
+    /// 行い、重なった場合はその回を飛ばす（サンプラーの状態を競合させない）。
+    /// </summary>
+    private async void SampleSystemUsage()
+    {
+        if (_systemSampling || _exiting || _noPoll || !SystemSectionVisible)
+        {
+            return;
+        }
+
+        _systemSampling = true;
+        try
+        {
+            var includeGpu = _settings.ShowGpuUsage;
+            var usage = await Task.Run(
+                () => _systemSampler.Sample(includeGpu), _cts.Token);
+            if (_exiting || IsDisposed)
+            {
+                return;
+            }
+
+            _systemUsage = usage;
+            Log.Debug($"使用率 CPU={usage.CpuPercent:0}% GPU={usage.GpuPercent:0}% " +
+                      $"メモリ={usage.MemoryPercent:0}% " +
+                      $"({usage.MemoryUsedGb:0.0}/{usage.MemoryTotalGb:0.0}GB)");
+            Invalidate();
+        }
+        catch (OperationCanceledException)
+        {
+            // 終了処理中
+        }
+        catch (Exception ex)
+        {
+            Log.Info("使用率取得でエラー: " + ex.Message);
+        }
+        finally
+        {
+            _systemSampling = false;
+        }
     }
 
     /// <summary>表示する機器の設定をビットにまとめたもの（変更検出用）。</summary>
@@ -228,26 +332,76 @@ internal sealed class WidgetForm : Form
         (_settings.ShowDualSense ? 32 : 0) |
         (_settings.ShowBluetooth ? 64 : 0);
 
-    /// <summary>設定で表示する行の数。Bluetooth は見つかった機器数ぶん（最低1行）。</summary>
-    private int VisibleRowCount() =>
+    /// <summary>描画する1行。残量テキスト／区切り線／使用率（バー付き）の3種。</summary>
+    private enum RowKind
+    {
+        Text,
+        Divider,
+        Usage,
+    }
+
+    private readonly record struct DisplayRow(
+        RowKind Kind,
+        string Text,
+        Color Color,
+        string Label = "",
+        double? Percent = null,
+        string Detail = "");
+
+    /// <summary>実際に描く行の数（案内1行・区切り線・使用率行を含む）。高さ調整はこれに合わせる。</summary>
+    private int VisibleRowCount() => VisibleRows().Count;
+
+    /// <summary>表示オンの機器数からの行数見積もり（Bluetooth は最低1行）。</summary>
+    private int SelectedRowEstimate() =>
         (_settings.ShowInzone ? 1 : 0) +
         (_settings.ShowMayaX ? 1 : 0) +
         (_settings.ShowScimitar ? 1 : 0) +
         (_settings.ShowRival3 ? 1 : 0) +
         (_settings.ShowXbox ? 1 : 0) +
         (_settings.ShowDualSense ? 1 : 0) +
-        (_settings.ShowBluetooth ? Math.Max(1, _bluetoothLines.Count) : 0);
+        (_settings.ShowBluetooth ? Math.Max(1, _bluetoothLines.Count) : 0) +
+        SystemSectionRowCount();
+
+    /// <summary>使用率セクションの行数（区切り線＋表示項目）。オフなら0。</summary>
+    private int SystemSectionRowCount()
+    {
+        if (!SystemSectionVisible)
+        {
+            return 0;
+        }
+
+        return 1
+            + (_settings.ShowCpuUsage ? 1 : 0)
+            + (_settings.ShowGpuUsage ? 1 : 0)
+            + (_settings.ShowMemoryUsage ? 1 : 0);
+    }
+
+    // 「未接続の機器は非表示」がオンのとき行を出すかどうかの判定。
+    // 残量が取れている、または接続自体は確認できている機器だけ出す。
+    // 取得前・取得中（値なし）は出さないため、接続した機器は
+    // 取得が終わった時点で現れる。--no-poll（切り分け用）では
+    // 状態が分からないので隠さない。
+    private bool ShowRow(bool connected)
+        => _noPoll || !_settings.HideDisconnected || connected;
+
+    private static bool MouseConnected(MouseReading r)
+        => r.Percent is not null || r.Connected == true;
+
+    private static bool ControllerConnected(ControllerReading r)
+        => r.Percent is not null || r.Band is not null || r.Wired
+           || r.Connected == true;
 
     /// <summary>
     /// 表示行数が変わったときだけ、増減した行数ぶん高さを調整する。
     /// 手動リサイズした大きさ自体は尊重し、それ以外のときは触らない。
-    /// 全機器オフのときはプレースホルダー1行ぶんとして数える。
+    /// 行が無いときは案内1行ぶんとして数える。
     /// </summary>
     private void AdjustHeightForRowCount()
     {
         var rows = Math.Max(1, VisibleRowCount());
         var delta = rows - Math.Max(1, _lastVisibleRowCount);
-        _lastVisibleRowCount = VisibleRowCount();
+        _lastVisibleRowCount = rows;
+        _settings.SavedRowCount = rows;
         if (delta == 0)
         {
             return;
@@ -258,52 +412,132 @@ internal sealed class WidgetForm : Form
         _settings.Height = Height;
     }
 
-    /// <summary>実際に描く行の一覧。全機器オフなら案内1行だけ返す。</summary>
-    private List<(string Text, Color Color)> VisibleLines()
+    /// <summary>
+    /// 実際に描く行の一覧。設定の並び順に、表示オンの機器のうち
+    /// 「未接続の機器は非表示」がオンなら接続中の機器だけを出す。
+    /// 残量行が無いときは案内1行を出す（ウィジェットを見失わず、
+    /// ドラッグや右クリックメニューが使えるようにするため）。
+    /// 使用率セクションがオンなら、区切り線と使用率行を末尾に付ける。
+    /// </summary>
+    private List<DisplayRow> VisibleRows()
     {
-        var lines = new List<(string Text, Color Color)>();
-        if (_settings.ShowInzone)
+        var rows = new List<DisplayRow>();
+        void AddLine((string Text, Color Color) line)
+            => rows.Add(new DisplayRow(RowKind.Text, line.Text, line.Color));
+
+        // 設定で決めた並び順に、表示オンかつ（未接続非表示なら）接続中の
+        // 機器だけを出す。Bluetooth はその位置にまとめて、名前順で並ぶ。
+        foreach (var key in _settings.NormalizedDeviceOrder())
         {
-            lines.Add(_inzoneLine);
+            switch (key)
+            {
+                case "inzone" when _settings.ShowInzone
+                    && ShowRow(_lastInzone.HasValue):
+                    AddLine(_inzoneLine);
+                    break;
+                case "maya" when _settings.ShowMayaX
+                    && ShowRow(MouseConnected(_lastMaya)):
+                    AddLine(_mayaLine);
+                    break;
+                case "scimitar" when _settings.ShowScimitar
+                    && ShowRow(MouseConnected(_lastScimitar)):
+                    AddLine(_scimitarLine);
+                    break;
+                case "rival3" when _settings.ShowRival3
+                    && ShowRow(MouseConnected(_lastRival3)):
+                    AddLine(_rival3Line);
+                    break;
+                case "xbox" when _settings.ShowXbox
+                    && ShowRow(ControllerConnected(_lastXbox)):
+                    AddLine(_xboxLine);
+                    break;
+                case "dualsense" when _settings.ShowDualSense
+                    && ShowRow(ControllerConnected(_lastDualSense)):
+                    AddLine(_dualSenseLine);
+                    break;
+                case "bluetooth" when _settings.ShowBluetooth:
+                    if (_lastBluetooth.Devices.Count > 0)
+                    {
+                        foreach (var line in _bluetoothLines)
+                        {
+                            AddLine(line);
+                        }
+                    }
+                    else if (ShowRow(connected: false))
+                    {
+                        // 対象機器が無いときの案内行（「Bluetooth 未接続」等）。
+                        // 未接続非表示がオンならこの行自体を出さない。
+                        foreach (var line in _bluetoothLines)
+                        {
+                            AddLine(line);
+                        }
+                    }
+
+                    break;
+            }
         }
 
-        if (_settings.ShowMayaX)
+        if (rows.Count == 0)
         {
-            lines.Add(_mayaLine);
+            var anySelected = _settings.ShowInzone || _settings.ShowMayaX
+                || _settings.ShowScimitar || _settings.ShowRival3
+                || _settings.ShowXbox || _settings.ShowDualSense
+                || _settings.ShowBluetooth;
+            AddLine(anySelected
+                ? ("接続中の機器がありません", Color.Gray)
+                : ("表示する機器が選ばれていません", Color.Gray));
         }
 
-        if (_settings.ShowScimitar)
+        if (SystemSectionVisible)
         {
-            lines.Add(_scimitarLine);
+            rows.Add(new DisplayRow(RowKind.Divider, "", Color.Gray));
+            var usage = _systemUsage;
+            if (_settings.ShowCpuUsage)
+            {
+                rows.Add(UsageRow("CPU", usage?.CpuPercent));
+            }
+
+            if (_settings.ShowGpuUsage)
+            {
+                // カウンタが無い環境では「取得不可」と明示する
+                // （0% と区別するため）。初回収集前は取得中として扱う。
+                var detail = usage is { GpuAvailable: false } ? "取得不可" : "";
+                rows.Add(UsageRow("GPU", usage?.GpuPercent, detail));
+            }
+
+            if (_settings.ShowMemoryUsage)
+            {
+                var detail = usage is { MemoryTotalGb: > 0 }
+                    ? $"{usage.MemoryUsedGb:0.0}/{usage.MemoryTotalGb:0}GB"
+                    : "";
+                rows.Add(UsageRow("メモリ", usage?.MemoryPercent, detail));
+            }
         }
 
-        if (_settings.ShowRival3)
-        {
-            lines.Add(_rival3Line);
-        }
-
-        if (_settings.ShowXbox)
-        {
-            lines.Add(_xboxLine);
-        }
-
-        if (_settings.ShowDualSense)
-        {
-            lines.Add(_dualSenseLine);
-        }
-
-        if (_settings.ShowBluetooth)
-        {
-            lines.AddRange(_bluetoothLines);
-        }
-
-        if (lines.Count == 0)
-        {
-            lines.Add(("表示する機器が選ばれていません", Color.Gray));
-        }
-
-        return lines;
+        return rows;
     }
+
+    /// <summary>使用率1行。値が無い間は詳細（取得不可など）か「--」を出す。</summary>
+    private DisplayRow UsageRow(string label, double? percent, string detail = "")
+    {
+        if (_noPoll)
+        {
+            return new DisplayRow(RowKind.Usage, "", Color.Gray, label, null, "取得停止中");
+        }
+
+        var color = percent is { } value
+            ? UsageColor(value)
+            : Color.Gray;
+        return new DisplayRow(RowKind.Usage, "", color, label, percent, detail);
+    }
+
+    /// <summary>使用率の色: 95%以上=赤 / 80%以上=橙 / それ以外は緑。</summary>
+    private static Color UsageColor(double percent) => percent switch
+    {
+        >= 95 => Color.FromArgb(255, 90, 90),
+        >= 80 => Color.FromArgb(255, 170, 60),
+        _ => Color.FromArgb(80, 200, 120),
+    };
 
     private void ApplyClickThroughStyle()
     {
@@ -334,6 +568,8 @@ internal sealed class WidgetForm : Form
 
         _settings.Visible = Visible;
         _settings.Save();
+        // 隠れている間は使用率取得を止め、再表示で即座に取り直す。
+        UpdateSystemTimer();
         Log.Info(Visible ? "ウィジェットを表示しました" : "ウィジェットを隠しました（トレイ常駐は継続）");
     }
 
@@ -370,6 +606,7 @@ internal sealed class WidgetForm : Form
         _settings.Visible = Visible;
         _settings.Save();
         _pollTimer.Stop();
+        _systemTimer.Stop();
         _cts.Cancel();
         _tray.Visible = false;
         _tray.Dispose();
@@ -384,6 +621,7 @@ internal sealed class WidgetForm : Form
             _settings.Top = Top;
             _settings.Width = Width;
             _settings.Height = Height;
+            _settings.SavedRowCount = Math.Max(1, VisibleRowCount());
         }
     }
 
@@ -421,6 +659,8 @@ internal sealed class WidgetForm : Form
             _pollTimer.Start();
             Log.Info("残量取得タイマーを開始しました");
         }
+
+        UpdateSystemTimer();
 
         // 起動時のアップデート確認は初回表示のときだけ、少し待ってから。
         // --no-poll（切り分け用）では通信も止める。
@@ -638,14 +878,34 @@ internal sealed class WidgetForm : Form
 
         using var font = new Font("Yu Gothic UI", _settings.FontSize,
             FontStyle.Bold, GraphicsUnit.Pixel);
-        var lines = VisibleLines();
+        var rows = VisibleRows();
         var lineHeight = _settings.FontSize * 1.45f;
-        var totalHeight = lineHeight * lines.Count;
+        var totalHeight = lineHeight * rows.Count;
         var y = Math.Max(4f, (Height - totalHeight) / 2f);
-        foreach (var (text, color) in lines)
+        foreach (var row in rows)
         {
-            using var brush = new SolidBrush(color);
-            g.DrawString(text, font, brush, 12f, y);
+            switch (row.Kind)
+            {
+                case RowKind.Divider:
+                    using (var pen = new Pen(Color.FromArgb(80, 80, 92)))
+                    {
+                        var midY = y + lineHeight / 2f;
+                        g.DrawLine(pen, 12f, midY, Width - 12f, midY);
+                    }
+
+                    break;
+                case RowKind.Usage:
+                    DrawUsageRow(g, font, row, y, lineHeight);
+                    break;
+                default:
+                    using (var brush = new SolidBrush(row.Color))
+                    {
+                        g.DrawString(row.Text, font, brush, 12f, y);
+                    }
+
+                    break;
+            }
+
             y += lineHeight;
         }
 
@@ -656,6 +916,68 @@ internal sealed class WidgetForm : Form
             var offset = 4 + i * 4;
             g.FillEllipse(grip, Width - offset - 3, Height - 7, 3, 3);
             g.FillEllipse(grip, Width - 7, Height - offset - 3, 3, 3);
+        }
+    }
+
+    /// <summary>
+    /// 使用率1行の描画: ラベル ＋ バー ＋ 右寄せの %（メモリは GB 併記）。
+    /// 値が取れていない間はバーを空にして詳細（取得不可など）か「--」を出す。
+    /// </summary>
+    private void DrawUsageRow(
+        Graphics g, Font font, DisplayRow row, float y, float lineHeight)
+    {
+        var textColor = Color.FromArgb(240, 240, 240);
+        using var textBrush = new SolidBrush(textColor);
+        g.DrawString(row.Label, font, textBrush, 12f, y);
+
+        var valueText = row.Percent is { } percent
+            ? $"{percent:0}%"
+            : row.Detail.Length > 0 && row.Label != "メモリ" ? row.Detail : "--";
+        if (row.Percent is not null && row.Detail.Length > 0)
+        {
+            valueText += $" {row.Detail}";
+        }
+
+        var valueWidth = g.MeasureString(valueText, font).Width;
+        using (var valueBrush = new SolidBrush(
+                   row.Percent is null ? Color.Gray : textColor))
+        {
+            g.DrawString(valueText, font, valueBrush,
+                Width - 12f - valueWidth, y);
+        }
+
+        // ラベル幅は「メモリ」に合わせ、バーの開始位置を揃える。
+        var labelWidth = Math.Max(
+            g.MeasureString("メモリ", font).Width,
+            g.MeasureString(row.Label, font).Width);
+        var barX = 12f + labelWidth + 8f;
+        var barRight = Width - 12f - valueWidth - 8f;
+        var barWidth = barRight - barX;
+        if (barWidth < 24f)
+        {
+            return; // 狭すぎるときは数字だけ出す
+        }
+
+        var barHeight = Math.Max(6f, _settings.FontSize * 0.45f);
+        var barY = y + (lineHeight - barHeight) / 2f;
+        var radius = (int)Math.Max(2, barHeight / 2);
+        using (var back = new SolidBrush(Color.FromArgb(58, 58, 68)))
+        using (var path = RoundedRect(
+                   Rectangle.Round(new RectangleF(barX, barY, barWidth, barHeight)),
+                   radius))
+        {
+            g.FillPath(back, path);
+        }
+
+        if (row.Percent is { } value && value > 0)
+        {
+            var fillWidth = Math.Max(barHeight,
+                barWidth * (float)Math.Clamp(value, 0, 100) / 100f);
+            using var fill = new SolidBrush(row.Color);
+            using var path = RoundedRect(
+                Rectangle.Round(new RectangleF(barX, barY, fillWidth, barHeight)),
+                radius);
+            g.FillPath(fill, path);
         }
     }
 
@@ -896,8 +1218,8 @@ internal sealed class WidgetForm : Form
                     }));
             }
 
-            // Rival 3 / Xbox / DualSense / Bluetooth は実験的対応のため、
-            // 表示オンのときだけ問い合わせる（上の3機器も同じ扱いに揃えた）。
+            // 表示オフの機器は問い合わせ自体を行わない。
+            // 未接続で隠れている機器も、接続を検知するため取得は続ける。
             if (snapshot.ShowRival3)
             {
                 completions.Add(ObservePollAsync(
@@ -1004,6 +1326,9 @@ internal sealed class WidgetForm : Form
 
             if (first)
             {
+                // 初回はここでまとめて高さを合わせる（AfterDevicePoll 参照）。
+                AdjustHeightForRowCount();
+                Invalidate();
                 Log.Info("初回の残量取得が完了し、表示を更新しました");
             }
 
@@ -1053,8 +1378,14 @@ internal sealed class WidgetForm : Form
     /// <summary>1機器分の反映後に行う共通処理（高さ・再描画・トレイ表示）。</summary>
     private void AfterDevicePoll(PollSettings snapshot, PollResults results)
     {
-        // Bluetooth の行数は取得結果で変わるため、ここでも高さを合わせる。
-        AdjustHeightForRowCount();
+        // 行数は取得結果で変わるため、ここでも高さを合わせる。
+        // ただし初回は全機器の取得が終わるまで合わせない
+        // （機器が1台ずつ現れるたびに高さが伸び縮みするのを防ぐ。
+        // 初回の調整は PollNowAsync の最後にまとめて行う）。
+        if (_firstPollDone)
+        {
+            AdjustHeightForRowCount();
+        }
         Invalidate();
         UpdateTrayText(snapshot, results);
     }
@@ -1183,9 +1514,10 @@ internal sealed class WidgetForm : Form
     {
         if (!r.HasValue)
         {
-            return r.TransmitterFound
-                ? ("INZONE  取得待ち…", Color.Gray)
-                : ("INZONE  未接続", Color.Gray);
+            // 取得が終わって値が無い＝イヤホンが応答していない。
+            // トランスミッタだけあっても「取得待ち」のままにはせず、
+            // 未接続として扱う（未接続非表示がオンなら行自体が消える）。
+            return ("INZONE  未接続", Color.Gray);
         }
 
         static string Fmt(int? v) => v is { } n ? $"{n}%" : "--";
@@ -1259,49 +1591,45 @@ internal sealed class WidgetForm : Form
     {
         static string Fmt(int? v) => v is { } n ? $"{n}%" : "--";
         var parts = new List<string>();
-        if (snapshot.ShowInzone && _settings.ShowInzone)
+        // トレイ表示もウィジェットと同じ並び順にする。
+        foreach (var key in _settings.NormalizedDeviceOrder())
         {
-            parts.Add($"INZONE L{Fmt(results.Inzone.Left)} R{Fmt(results.Inzone.Right)}");
-        }
-
-        if (snapshot.ShowMayaX && _settings.ShowMayaX)
-        {
-            parts.Add($"Maya {Fmt(results.Maya.Percent)}");
-        }
-
-        if (snapshot.ShowScimitar && _settings.ShowScimitar)
-        {
-            parts.Add($"Scimitar {Fmt(results.Scimitar.Percent)}");
-        }
-
-        if (snapshot.ShowRival3 && _settings.ShowRival3)
-        {
-            parts.Add($"Rival 3 {Fmt(results.Rival3.Percent)}");
-        }
-
-        if (snapshot.ShowXbox && _settings.ShowXbox)
-        {
-            var xboxText = results.Xbox.Band switch
+            switch (key)
             {
-                BatteryBand.Empty => "空",
-                BatteryBand.Low => "低",
-                BatteryBand.Medium => "中",
-                BatteryBand.Full => "満",
-                _ => results.Xbox.Wired ? "有線" : "--",
-            };
-            parts.Add($"Xbox {xboxText}");
-        }
+                case "inzone" when snapshot.ShowInzone && _settings.ShowInzone:
+                    parts.Add(
+                        $"INZONE L{Fmt(results.Inzone.Left)} R{Fmt(results.Inzone.Right)}");
+                    break;
+                case "maya" when snapshot.ShowMayaX && _settings.ShowMayaX:
+                    parts.Add($"Maya {Fmt(results.Maya.Percent)}");
+                    break;
+                case "scimitar" when snapshot.ShowScimitar && _settings.ShowScimitar:
+                    parts.Add($"Scimitar {Fmt(results.Scimitar.Percent)}");
+                    break;
+                case "rival3" when snapshot.ShowRival3 && _settings.ShowRival3:
+                    parts.Add($"Rival 3 {Fmt(results.Rival3.Percent)}");
+                    break;
+                case "xbox" when snapshot.ShowXbox && _settings.ShowXbox:
+                    var xboxText = results.Xbox.Band switch
+                    {
+                        BatteryBand.Empty => "空",
+                        BatteryBand.Low => "低",
+                        BatteryBand.Medium => "中",
+                        BatteryBand.Full => "満",
+                        _ => results.Xbox.Wired ? "有線" : "--",
+                    };
+                    parts.Add($"Xbox {xboxText}");
+                    break;
+                case "dualsense" when snapshot.ShowDualSense && _settings.ShowDualSense:
+                    parts.Add($"DualSense {Fmt(results.DualSense.Percent)}");
+                    break;
+                case "bluetooth" when snapshot.ShowBluetooth && _settings.ShowBluetooth:
+                    foreach (var device in results.Bluetooth.Devices)
+                    {
+                        parts.Add($"{device.Name} {device.Percent}%");
+                    }
 
-        if (snapshot.ShowDualSense && _settings.ShowDualSense)
-        {
-            parts.Add($"DualSense {Fmt(results.DualSense.Percent)}");
-        }
-
-        if (snapshot.ShowBluetooth && _settings.ShowBluetooth)
-        {
-            foreach (var device in results.Bluetooth.Devices)
-            {
-                parts.Add($"{device.Name} {device.Percent}%");
+                    break;
             }
         }
 
@@ -1445,6 +1773,8 @@ internal sealed class WidgetForm : Form
         if (disposing)
         {
             _pollTimer.Dispose();
+            _systemTimer.Dispose();
+            _systemSampler.Dispose();
             _cts.Dispose();
             _menu.Dispose();
             _tray.Dispose();

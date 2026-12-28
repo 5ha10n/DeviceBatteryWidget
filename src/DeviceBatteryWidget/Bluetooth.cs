@@ -4,7 +4,7 @@ using System.Text;
 namespace DeviceBatteryWidget;
 
 /// <summary>
-/// Bluetooth 機器の汎用残量取得（実験的対応・実機未検証）。
+/// Bluetooth 機器の汎用残量取得（実機確認済み）。
 ///
 /// Windows が Bluetooth 機器の残量を保持している場合、PnP デバイス
 /// プロパティ DEVPKEY_Bluetooth_Battery（{104EA319-...} PID 2）に

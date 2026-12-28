@@ -52,13 +52,22 @@ internal sealed class InzonePoller
     private const int VendorId = 0x054C;
     private const int ProductId = 0x0EC2;
     private const int ReportLength = 64;
-    private static readonly TimeSpan KeepLastValue = TimeSpan.FromMinutes(10);
+
+    // 1回の取得全体の上限。応答が無いとき（イヤホン未接続など）に
+    // 候補インターフェース全部を長く待たないため。
+    private static readonly TimeSpan PollBudget = TimeSpan.FromSeconds(9);
 
     private InzoneReading _last = new();
     private ushort _nextTransactionId = 1;
+    // 前回応答したインターフェース。次回はここを最初に、長めに試す。
+    private string? _lastGoodPath;
+    private int _consecutiveFailures;
+    // verbose ログ用の状態名（遷移したときだけ書く）。
+    private string _state = "未取得";
 
     public async Task<InzoneReading> PollAsync(CancellationToken ct)
     {
+        var started = DateTimeOffset.Now;
         IReadOnlyList<HidDevice> candidates;
         try
         {
@@ -72,35 +81,80 @@ internal sealed class InzonePoller
 
         if (candidates.Count == 0)
         {
-            return KeepOrClear(transmitterFound: false, null);
+            // トランスミッタ自体が無い＝未接続が確定。前回値は残さない。
+            _consecutiveFailures = 0;
+            _last = new InzoneReading { TransmitterFound = false };
+            SetState("未接続（トランスミッタなし）");
+            return _last;
         }
 
-        foreach (var device in candidates)
+        // 前回応答したインターフェースを先頭に寄せる。
+        var ordered = candidates
+            .OrderByDescending(d => d.Path == _lastGoodPath)
+            .ToList();
+        var deadline = started + PollBudget;
+        for (var i = 0; i < ordered.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
-            var reading = await TryReadDeviceAsync(device, ct).ConfigureAwait(false);
+            if (DateTimeOffset.Now >= deadline)
+            {
+                Log.Debug("INZONE 取得予算を使い切ったため打ち切り");
+                break;
+            }
+
+            // 主候補（前回応答した所、無ければ先頭）は GET を最大3回、
+            // それ以外は1回だけ試す。接続中なら応答はすぐ返るため、
+            // 未接続時の待ち時間を短くできる。
+            var primary = i == 0;
+            var reading = await TryReadDeviceAsync(
+                ordered[i], attempts: primary ? 3 : 1,
+                waitPerAttempt: primary ? TimeSpan.FromSeconds(2)
+                                        : TimeSpan.FromMilliseconds(1500),
+                deadline, ct).ConfigureAwait(false);
             if (reading is not null)
             {
+                _lastGoodPath = ordered[i].Path;
+                _consecutiveFailures = 0;
                 _last = reading;
+                SetState("接続中（残量あり）");
+                Log.Debug($"INZONE 取得成功: 候補{i + 1}/{ordered.Count} " +
+                          $"{(DateTimeOffset.Now - started).TotalSeconds:0.0}秒");
                 return reading;
             }
         }
 
-        // トランスミッタはあるが応答なし（イヤホンがケース内など）。
+        // トランスミッタはあるが応答なし（イヤホンが未接続・ケース内など）。
+        Log.Debug($"INZONE 応答なし: 候補{ordered.Count}件 " +
+                  $"{(DateTimeOffset.Now - started).TotalSeconds:0.0}秒");
         return KeepOrClear(transmitterFound: true, null);
     }
 
+    /// <summary>
+    /// 応答が無かったときの扱い。一時的な失敗に備えて前回値は
+    /// 1回だけ保持し、続けて取れなければ未接続として値を消す
+    /// （古い残量や「取得待ち」を出し続けないため）。
+    /// </summary>
     private InzoneReading KeepOrClear(bool transmitterFound, string? error)
     {
-        var fresh = _last.UpdatedAt is { } at && DateTimeOffset.Now - at < KeepLastValue;
-        if (fresh && _last.HasValue)
+        _consecutiveFailures++;
+        if (_last.HasValue && _consecutiveFailures < 2)
         {
-            // 直近の値を保持（表示側で updated の古さが分かる）。
+            SetState("前回値を保持（応答なし1回目）");
             return _last with { TransmitterFound = transmitterFound, Error = error };
         }
 
         _last = new InzoneReading { TransmitterFound = transmitterFound, Error = error };
+        SetState(transmitterFound ? "未接続（応答なし）" : "未接続");
         return _last;
+    }
+
+    private void SetState(string state)
+    {
+        if (_state != state)
+        {
+            Log.Debug($"INZONE 状態: {_state} -> {state}");
+            _state = state;
+        }
     }
 
     private static IReadOnlyList<HidDevice> FindCandidates()
@@ -117,7 +171,9 @@ internal sealed class InzonePoller
             .ToList();
     }
 
-    private async Task<InzoneReading?> TryReadDeviceAsync(HidDevice device, CancellationToken ct)
+    private async Task<InzoneReading?> TryReadDeviceAsync(
+        HidDevice device, int attempts, TimeSpan waitPerAttempt,
+        DateTimeOffset deadline, CancellationToken ct)
     {
         FileStream? stream = null;
         var canQuery = device.OutputLength >= ReportLength;
@@ -147,10 +203,15 @@ internal sealed class InzonePoller
         using (stream)
         {
             var buffer = new byte[Math.Max(ReportLength, device.InputLength)];
-            // GETを送って最大3秒待つ、を最大3回（受動レポートも拾う）。
-            for (var attempt = 0; attempt < 3; attempt++)
+            for (var attempt = 0; attempt < attempts; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
+                var remaining = deadline - DateTimeOffset.Now;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    return null;
+                }
+
                 if (canQuery)
                 {
                     var report = BuildBatteryGet(device.OutputLength, NextTransactionId());
@@ -169,7 +230,8 @@ internal sealed class InzonePoller
                     }
                 }
 
-                var reading = await WaitForReportAsync(stream, buffer, TimeSpan.FromSeconds(3), ct)
+                var wait = remaining < waitPerAttempt ? remaining : waitPerAttempt;
+                var reading = await WaitForReportAsync(stream, buffer, wait, ct)
                     .ConfigureAwait(false);
                 if (reading is not null)
                 {

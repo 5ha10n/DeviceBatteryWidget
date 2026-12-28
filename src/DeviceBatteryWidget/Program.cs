@@ -3,9 +3,10 @@ namespace DeviceBatteryWidget;
 /// <summary>
 /// DeviceBatteryWidget
 /// INZONE Buds / Maya X / Scimitar Elite Wireless SE の残量と、
-/// Rival 3 Wireless / Xbox コントローラー / DualSense（いずれも実験的対応）の
-/// 残量を、デスクトップ上の小さな半透明ウィジェット
-/// （機器ごとに最大6行、表示は設定で選択可）で常時表示する。
+/// Rival 3 Wireless / Xbox コントローラー（実験的対応）、
+/// DualSense、Bluetooth 機器の残量を、デスクトップ上の小さな
+/// 半透明ウィジェット（機器ごとに1行、表示は設定で選択可。
+/// 未接続の機器の行は既定で隠れる）で常時表示する。
 /// ゲームとは独立して動作するデスクトップアプリ。
 ///
 /// 使い方:
