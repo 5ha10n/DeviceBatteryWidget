@@ -11,8 +11,9 @@
     <LangVersion>latest</LangVersion>
     <!-- バージョン。リリース時はタグ（v1.4.0 等）から workflow が上書きする。
          ここはローカルビルド時の既定値で、アップデート確認の比較に使う。 -->
-    <Version>1.4.0</Version>
+    <Version>1.3.1</Version>
     <AssemblyName>DeviceBatteryWidget</AssemblyName>
+    <ApplicationIcon>app.ico</ApplicationIcon>
     <RootNamespace>DeviceBatteryWidget</RootNamespace>
     <!-- 外部NuGetパッケージなし。publish時に自己完結型単体exeにできる（build.bat参照） -->
   </PropertyGroup>

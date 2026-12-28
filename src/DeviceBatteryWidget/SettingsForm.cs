@@ -29,6 +29,7 @@ internal sealed class SettingsForm : Form
         _onChanged = onChanged;
 
         Text = "DeviceBatteryWidget 設定";
+        Icon = AppIcon.Load();
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;

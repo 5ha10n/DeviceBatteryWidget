@@ -1,5 +1,4 @@
 using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 
 namespace DeviceBatteryWidget;
@@ -113,6 +112,7 @@ internal sealed class WidgetForm : Form
         Location = InitialLocation(settings);
         TopMost = settings.AlwaysOnTop;
         Text = "DeviceBatteryWidget";
+        Icon = AppIcon.Load();
         BackColor = Color.FromArgb(18, 18, 22);
         DoubleBuffered = true;
         // Opacity が 1.0 だとレイヤードウィンドウにならず
@@ -155,7 +155,7 @@ internal sealed class WidgetForm : Form
 
         _tray = new NotifyIcon
         {
-            Icon = CreateTrayIcon(),
+            Icon = AppIcon.Load(),
             Text = "DeviceBatteryWidget",
             Visible = true,
             ContextMenuStrip = _menu,
@@ -999,40 +999,6 @@ internal sealed class WidgetForm : Form
         return path;
     }
 
-    private static Icon CreateTrayIcon()
-    {
-        try
-        {
-            using var bitmap = new Bitmap(32, 32, PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(bitmap))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.Clear(Color.Transparent);
-                using var body = new Pen(Color.White, 2.5f);
-                using var fill = new SolidBrush(Color.FromArgb(80, 200, 120));
-                g.DrawRectangle(body, 3, 10, 22, 13);
-                g.FillRectangle(fill, 5, 12, 14, 9);
-                g.FillRectangle(Brushes.White, 26, 14, 3, 5);
-            }
-
-            var hIcon = bitmap.GetHicon();
-            try
-            {
-                using var tmp = Icon.FromHandle(hIcon);
-                return (Icon)tmp.Clone();
-            }
-            finally
-            {
-                Native.DestroyIcon(hIcon);
-            }
-        }
-        catch (Exception ex)
-        {
-            Log.Info("トレイアイコン作成に失敗、標準アイコンで代替: " + ex.Message);
-            return (Icon)SystemIcons.Application.Clone();
-        }
-    }
-
     // ---------- 残量取得 ----------
 
     internal void RequestRefresh()
@@ -1797,7 +1763,5 @@ internal sealed class WidgetForm : Form
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
         public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
-        [DllImport("user32.dll")]
-        public static extern bool DestroyIcon(IntPtr hIcon);
     }
 }
