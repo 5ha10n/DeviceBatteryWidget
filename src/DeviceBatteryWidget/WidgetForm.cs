@@ -5,7 +5,8 @@ using System.Runtime.InteropServices;
 namespace DeviceBatteryWidget;
 
 /// <summary>
-/// デスクトップ上の半透明バッテリーウィジェット（機器ごとに最大3行、表示は設定で選択可）。
+/// デスクトップ上の半透明バッテリーウィジェット（機器ごとに1行、表示は設定で選択可。
+/// Bluetooth 機器は見つかった分だけ行が増える）。
 ///
 /// 描画は通常の Form + Opacity + OnPaint。
 /// 以前は UpdateLayeredWindow + Bitmap.GetHbitmap で描いていたが、
@@ -23,6 +24,10 @@ internal sealed class WidgetForm : Form
     private readonly InzonePoller _inzone = new();
     private readonly MayaPoller _maya = new();
     private readonly ScimitarPoller _scimitar = new();
+    private readonly Rival3Poller _rival3 = new();
+    private readonly XboxPoller _xbox = new();
+    private readonly DualSensePoller _dualSense = new();
+    private readonly BluetoothPoller _bluetooth = new();
     private readonly CancellationTokenSource _cts = new();
     private readonly NotifyIcon _tray;
     private readonly ContextMenuStrip _menu;
@@ -36,13 +41,40 @@ internal sealed class WidgetForm : Form
     private (string Text, Color Color) _inzoneLine = ("INZONE  取得中…", Color.Gray);
     private (string Text, Color Color) _mayaLine = ("Maya X  取得中…", Color.Gray);
     private (string Text, Color Color) _scimitarLine = ("Scimitar  取得中…", Color.Gray);
+    private (string Text, Color Color) _rival3Line = ("Rival 3  取得中…", Color.Gray);
+    private (string Text, Color Color) _xboxLine = ("Xbox  取得中…", Color.Gray);
+    private (string Text, Color Color) _dualSenseLine = ("DualSense  取得中…", Color.Gray);
+    // Bluetooth は機器数が可変。見つからない間は案内1行を持つ。
+    private List<(string Text, Color Color)> _bluetoothLines =
+        new() { ("Bluetooth  取得中…", Color.Gray) };
+
+    // 直近の取得結果。並行取得で一部の機器だけ先に終わったとき、
+    // まだ取得中の機器は前回値をトレイ表示に残すために保持する。
+    private InzoneReading _lastInzone = new();
+    private MouseReading _lastMaya = new();
+    private MouseReading _lastScimitar = new();
+    private MouseReading _lastRival3 = new();
+    private ControllerReading _lastXbox = new();
+    private ControllerReading _lastDualSense = new();
+    private BluetoothReading _lastBluetooth = new();
 
     // 前回の表示行数。行数が変わったときだけ高さを増減するために覚えておく。
     private int _lastVisibleRowCount;
 
+    // 設定画面で表示機器が切り替わったか判定するための前回値
+    private int _lastDeviceVisibilityFlags;
+
     private bool _polling;
+    private bool _refreshQueued;
     private bool _firstPollDone;
     private bool _exiting;
+    private bool _updateChecking;
+    private bool _startupUpdateCheckDone;
+    // アップデート通知バルーンのクリックで開くページと、
+    // 直近のバルーンがアップデート通知だったかどうか
+    // （低残量通知のクリックで誤って開かないため）。
+    private string? _pendingUpdateUrl;
+    private bool _lastBalloonWasUpdate;
     private SettingsForm? _settingsForm;
 
     public WidgetForm(Settings settings, bool noPoll = false)
@@ -54,9 +86,14 @@ internal sealed class WidgetForm : Form
             _inzoneLine = ("INZONE  取得停止中", Color.Gray);
             _mayaLine = ("Maya X  取得停止中", Color.Gray);
             _scimitarLine = ("Scimitar  取得停止中", Color.Gray);
+            _rival3Line = ("Rival 3  取得停止中", Color.Gray);
+            _xboxLine = ("Xbox  取得停止中", Color.Gray);
+            _dualSenseLine = ("DualSense  取得停止中", Color.Gray);
+            _bluetoothLines = new() { ("Bluetooth  取得停止中", Color.Gray) };
         }
 
         _lastVisibleRowCount = VisibleRowCount();
+        _lastDeviceVisibilityFlags = DeviceVisibilityFlags();
 
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
@@ -95,6 +132,8 @@ internal sealed class WidgetForm : Form
         _menu.Items.Add(_menuClickThrough);
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(new ToolStripMenuItem("設定…", null, (_, _) => OpenSettings()));
+        _menu.Items.Add(new ToolStripMenuItem("アップデートを確認", null,
+            (_, _) => _ = CheckForUpdatesAsync(manual: true)));
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(new ToolStripMenuItem("終了", null, (_, _) => ExitApp()));
         _menu.Opening += (_, _) =>
@@ -112,6 +151,14 @@ internal sealed class WidgetForm : Form
             ContextMenuStrip = _menu,
         };
         _tray.DoubleClick += (_, _) => ToggleVisible();
+        _tray.BalloonTipClicked += (_, _) =>
+        {
+            if (_lastBalloonWasUpdate && _pendingUpdateUrl is not null)
+            {
+                _lastBalloonWasUpdate = false;
+                UpdateChecker.OpenReleasesPage(_pendingUpdateUrl);
+            }
+        };
         Log.Info("トレイアイコンを作成しました");
 
         // 残量取得は UI スレッドのタイマーから始める。
@@ -171,11 +218,25 @@ internal sealed class WidgetForm : Form
         Invalidate();
     }
 
-    /// <summary>設定で表示する機器の数（0〜3）。</summary>
+    /// <summary>表示する機器の設定をビットにまとめたもの（変更検出用）。</summary>
+    private int DeviceVisibilityFlags() =>
+        (_settings.ShowInzone ? 1 : 0) |
+        (_settings.ShowMayaX ? 2 : 0) |
+        (_settings.ShowScimitar ? 4 : 0) |
+        (_settings.ShowRival3 ? 8 : 0) |
+        (_settings.ShowXbox ? 16 : 0) |
+        (_settings.ShowDualSense ? 32 : 0) |
+        (_settings.ShowBluetooth ? 64 : 0);
+
+    /// <summary>設定で表示する行の数。Bluetooth は見つかった機器数ぶん（最低1行）。</summary>
     private int VisibleRowCount() =>
         (_settings.ShowInzone ? 1 : 0) +
         (_settings.ShowMayaX ? 1 : 0) +
-        (_settings.ShowScimitar ? 1 : 0);
+        (_settings.ShowScimitar ? 1 : 0) +
+        (_settings.ShowRival3 ? 1 : 0) +
+        (_settings.ShowXbox ? 1 : 0) +
+        (_settings.ShowDualSense ? 1 : 0) +
+        (_settings.ShowBluetooth ? Math.Max(1, _bluetoothLines.Count) : 0);
 
     /// <summary>
     /// 表示行数が変わったときだけ、増減した行数ぶん高さを調整する。
@@ -214,6 +275,26 @@ internal sealed class WidgetForm : Form
         if (_settings.ShowScimitar)
         {
             lines.Add(_scimitarLine);
+        }
+
+        if (_settings.ShowRival3)
+        {
+            lines.Add(_rival3Line);
+        }
+
+        if (_settings.ShowXbox)
+        {
+            lines.Add(_xboxLine);
+        }
+
+        if (_settings.ShowDualSense)
+        {
+            lines.Add(_dualSenseLine);
+        }
+
+        if (_settings.ShowBluetooth)
+        {
+            lines.AddRange(_bluetoothLines);
         }
 
         if (lines.Count == 0)
@@ -268,6 +349,15 @@ internal sealed class WidgetForm : Form
         {
             ApplySettings();
             _settings.Save();
+            // 表示する機器が変わったら、次の定期取得（最大60秒後）を
+            // 待たずにすぐ取得し直す。オンにした直後に「未接続」の
+            // ままに見えるのを防ぐため。
+            var flags = DeviceVisibilityFlags();
+            if (flags != _lastDeviceVisibilityFlags)
+            {
+                _lastDeviceVisibilityFlags = flags;
+                RequestRefresh();
+            }
         });
         _settingsForm.Show();
     }
@@ -330,6 +420,125 @@ internal sealed class WidgetForm : Form
         {
             _pollTimer.Start();
             Log.Info("残量取得タイマーを開始しました");
+        }
+
+        // 起動時のアップデート確認は初回表示のときだけ、少し待ってから。
+        // --no-poll（切り分け用）では通信も止める。
+        if (!_startupUpdateCheckDone)
+        {
+            _startupUpdateCheckDone = true;
+            if (_settings.CheckUpdatesOnStartup && !_noPoll)
+            {
+                _ = CheckForUpdatesOnStartupAsync();
+            }
+        }
+    }
+
+    private async Task CheckForUpdatesOnStartupAsync()
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), _cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (!_exiting)
+        {
+            await CheckForUpdatesAsync(manual: false);
+        }
+    }
+
+    /// <summary>
+    /// アップデート確認。手動時は結果を必ずダイアログで知らせ、
+    /// 起動時は新しいバージョンがあり、まだ通知していない場合だけ
+    /// バルーン通知する（同じバージョンで繰り返し知らせない）。
+    /// ダウンロード自体は行わず、ページを開くところまで。
+    /// </summary>
+    private async Task CheckForUpdatesAsync(bool manual)
+    {
+        if (_updateChecking || _exiting)
+        {
+            return;
+        }
+
+        _updateChecking = true;
+        try
+        {
+            var result = await UpdateChecker.CheckAsync(_cts.Token);
+            if (_exiting || IsDisposed)
+            {
+                return;
+            }
+
+            switch (result.Status)
+            {
+                case UpdateStatus.UpdateAvailable:
+                    _pendingUpdateUrl = result.ReleaseUrl;
+                    if (manual)
+                    {
+                        // 手動で知らせたバージョンは、起動時に改めて通知しない。
+                        _settings.LastNotifiedUpdateVersion = result.LatestVersion;
+                        _settings.Save();
+                        var answer = MessageBox.Show(
+                            $"新しいバージョン v{result.LatestVersion} が公開されています" +
+                            $"（現在 v{UpdateChecker.CurrentVersionText}）。\n" +
+                            "ダウンロードページを開きますか？",
+                            "DeviceBatteryWidget",
+                            MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                        if (answer == DialogResult.Yes)
+                        {
+                            UpdateChecker.OpenReleasesPage(result.ReleaseUrl);
+                        }
+                    }
+                    else if (_settings.LastNotifiedUpdateVersion != result.LatestVersion)
+                    {
+                        _settings.LastNotifiedUpdateVersion = result.LatestVersion;
+                        _settings.Save();
+                        _lastBalloonWasUpdate = true;
+                        _tray.ShowBalloonTip(10000, "アップデートがあります",
+                            $"DeviceBatteryWidget v{result.LatestVersion} が公開されています。" +
+                            "クリックでダウンロードページを開きます。",
+                            ToolTipIcon.Info);
+                        Log.Info($"アップデート通知: v{result.LatestVersion} " +
+                                 $"（現在 v{UpdateChecker.CurrentVersionText}）");
+                    }
+
+                    break;
+
+                case UpdateStatus.UpToDate:
+                    if (manual)
+                    {
+                        MessageBox.Show(
+                            $"最新バージョンです（v{UpdateChecker.CurrentVersionText}）。",
+                            "DeviceBatteryWidget",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
+
+                    break;
+
+                default: // Failed
+                    if (manual)
+                    {
+                        MessageBox.Show(
+                            "アップデートを確認できませんでした。\n" +
+                            "ネットワーク接続を確認して、もう一度お試しください。",
+                            "DeviceBatteryWidget",
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Info("アップデート確認でエラー: " + ex.Message);
+        }
+        finally
+        {
+            _updateChecking = false;
         }
     }
 
@@ -520,10 +729,81 @@ internal sealed class WidgetForm : Form
         _ = PollNowAsync();
     }
 
+    /// <summary>
+    /// 1回の取得ラウンドで使う設定の写し。取得はバックグラウンドで
+    /// 並行に走るため、途中で設定画面が変更されても、このラウンドの
+    /// 対象機器・通知条件がぶれないように開始時点の値を固定する。
+    /// 表示機器の変更は _refreshQueued 経由で次のラウンドに反映される。
+    /// </summary>
+    private readonly struct PollSettings
+    {
+        public PollSettings(Settings settings)
+        {
+            ShowInzone = settings.ShowInzone;
+            ShowMayaX = settings.ShowMayaX;
+            ShowScimitar = settings.ShowScimitar;
+            ShowRival3 = settings.ShowRival3;
+            ShowXbox = settings.ShowXbox;
+            ShowDualSense = settings.ShowDualSense;
+            ShowBluetooth = settings.ShowBluetooth;
+            NotifyLowBattery = settings.NotifyLowBattery;
+            LowBatteryThreshold = settings.LowBatteryThreshold;
+        }
+
+        public bool ShowInzone { get; }
+        public bool ShowMayaX { get; }
+        public bool ShowScimitar { get; }
+        public bool ShowRival3 { get; }
+        public bool ShowXbox { get; }
+        public bool ShowDualSense { get; }
+        public bool ShowBluetooth { get; }
+        public bool NotifyLowBattery { get; }
+        public int LowBatteryThreshold { get; }
+    }
+
+    /// <summary>1回の取得ラウンドの結果置き場（UIスレッドでのみ触る）。</summary>
+    private sealed class PollResults
+    {
+        public PollResults(
+            InzoneReading inzone,
+            MouseReading maya,
+            MouseReading scimitar,
+            MouseReading rival3,
+            ControllerReading xbox,
+            ControllerReading dualSense,
+            BluetoothReading bluetooth)
+        {
+            Inzone = inzone;
+            Maya = maya;
+            Scimitar = scimitar;
+            Rival3 = rival3;
+            Xbox = xbox;
+            DualSense = dualSense;
+            Bluetooth = bluetooth;
+        }
+
+        public InzoneReading Inzone { get; set; }
+        public MouseReading Maya { get; set; }
+        public MouseReading Scimitar { get; set; }
+        public MouseReading Rival3 { get; set; }
+        public ControllerReading Xbox { get; set; }
+        public ControllerReading DualSense { get; set; }
+        public BluetoothReading Bluetooth { get; set; }
+    }
+
     private async Task PollNowAsync()
     {
-        if (_polling || _exiting)
+        if (_exiting)
         {
+            return;
+        }
+
+        if (_polling)
+        {
+            // 取得中に設定変更などで再取得が求められたら、終わった直後に取り直す。
+            // 何度求められても1回にまとめる（取得ラウンドを重ねないため、
+            // 同じポーラーが同時に2回走ることもない）。
+            _refreshQueued = true;
             return;
         }
 
@@ -536,53 +816,203 @@ internal sealed class WidgetForm : Form
                 Log.Info("初回の残量取得を開始します");
             }
 
-            InzoneReading inzone;
-            try
+            var snapshot = new PollSettings(_settings);
+            var results = new PollResults(
+                _lastInzone, _lastMaya, _lastScimitar, _lastRival3,
+                _lastXbox, _lastDualSense, _lastBluetooth);
+            var completions = new List<Task>();
+
+            // 表示オンの機器をすべて同時に取得し、終わった機器から順に
+            // 表示へ反映する。応答の遅い機器（未接続時の INZONE など）が
+            // 他の機器の表示を待たせないため。
+            // 各ポーラーは独立した状態を持ち、共有するのはロック付きの
+            // ログだけなので、並行に走らせても競合しない。
+            if (snapshot.ShowInzone)
             {
-                inzone = await _inzone.PollAsync(_cts.Token);
+                completions.Add(ObservePollAsync(
+                    Task.Run(PollInzoneAsync, _cts.Token),
+                    inzone =>
+                    {
+                        results.Inzone = inzone;
+                        _lastInzone = inzone;
+                        _inzoneLine = FormatInzone(inzone);
+                        if (first)
+                        {
+                            Log.Info($"INZONE 取得完了: L={inzone.Left} R={inzone.Right} " +
+                                     $"Case={inzone.Case} " +
+                                     $"送信機={(inzone.TransmitterFound ? "あり" : "なし")}");
+                        }
+
+                        AfterDevicePoll(snapshot, results);
+                        if (_settings.ShowInzone)
+                        {
+                            CheckInzoneLowBattery(snapshot, inzone);
+                        }
+                    }));
             }
-            catch (OperationCanceledException)
+
+            if (snapshot.ShowMayaX)
+            {
+                completions.Add(ObservePollAsync(
+                    Task.Run(() => SafePoll(_maya.Poll, "Maya X"), _cts.Token),
+                    maya =>
+                    {
+                        results.Maya = maya;
+                        _lastMaya = maya;
+                        _mayaLine = FormatMouse("Maya X", maya);
+                        if (first)
+                        {
+                            Log.Info($"Maya X 取得完了: {maya.Percent}% 充電={maya.Charging}");
+                        }
+
+                        AfterDevicePoll(snapshot, results);
+                        if (_settings.ShowMayaX)
+                        {
+                            CheckMouseLowBattery(snapshot, "Maya X", maya);
+                        }
+                    }));
+            }
+
+            if (snapshot.ShowScimitar)
+            {
+                completions.Add(ObservePollAsync(
+                    Task.Run(() => SafePoll(_scimitar.Poll, "Scimitar"), _cts.Token),
+                    scimitar =>
+                    {
+                        results.Scimitar = scimitar;
+                        _lastScimitar = scimitar;
+                        _scimitarLine = FormatMouse("Scimitar", scimitar);
+                        if (first)
+                        {
+                            Log.Info($"Scimitar 取得完了: {scimitar.Percent}% " +
+                                     $"充電={scimitar.Charging}");
+                        }
+
+                        AfterDevicePoll(snapshot, results);
+                        if (_settings.ShowScimitar)
+                        {
+                            CheckMouseLowBattery(snapshot, "Scimitar", scimitar);
+                        }
+                    }));
+            }
+
+            // Rival 3 / Xbox / DualSense / Bluetooth は実験的対応のため、
+            // 表示オンのときだけ問い合わせる（上の3機器も同じ扱いに揃えた）。
+            if (snapshot.ShowRival3)
+            {
+                completions.Add(ObservePollAsync(
+                    Task.Run(() => SafePoll(_rival3.Poll, "Rival 3"), _cts.Token),
+                    rival3 =>
+                    {
+                        results.Rival3 = rival3;
+                        _lastRival3 = rival3;
+                        _rival3Line = FormatMouse("Rival 3", rival3);
+                        if (first)
+                        {
+                            Log.Info($"Rival 3 取得完了: {rival3.Percent}% " +
+                                     $"充電={rival3.Charging}");
+                        }
+
+                        AfterDevicePoll(snapshot, results);
+                        if (_settings.ShowRival3)
+                        {
+                            CheckMouseLowBattery(snapshot, "Rival 3 Wireless", rival3);
+                        }
+                    }));
+            }
+
+            if (snapshot.ShowXbox)
+            {
+                completions.Add(ObservePollAsync(
+                    Task.Run(() => SafePollController(_xbox.Poll, "Xbox"), _cts.Token),
+                    xbox =>
+                    {
+                        results.Xbox = xbox;
+                        _lastXbox = xbox;
+                        _xboxLine = FormatController("Xbox", xbox);
+                        if (first)
+                        {
+                            Log.Info($"Xbox 取得完了: 段階={xbox.Band} 有線={xbox.Wired} " +
+                                     $"接続={xbox.Connected}");
+                        }
+
+                        AfterDevicePoll(snapshot, results);
+                        if (snapshot.NotifyLowBattery && _settings.ShowXbox)
+                        {
+                            CheckXboxBand(xbox);
+                        }
+                    }));
+            }
+
+            if (snapshot.ShowDualSense)
+            {
+                completions.Add(ObservePollAsync(
+                    Task.Run(() => SafePollController(_dualSense.Poll, "DualSense"), _cts.Token),
+                    dualSense =>
+                    {
+                        results.DualSense = dualSense;
+                        _lastDualSense = dualSense;
+                        _dualSenseLine = FormatController("DualSense", dualSense);
+                        if (first)
+                        {
+                            Log.Info($"DualSense 取得完了: {dualSense.Percent}% " +
+                                     $"充電={dualSense.Charging}");
+                        }
+
+                        AfterDevicePoll(snapshot, results);
+                        if (snapshot.NotifyLowBattery && _settings.ShowDualSense)
+                        {
+                            CheckOne(snapshot, "DualSense", dualSense.Percent,
+                                dualSense.Charging || dualSense.Full);
+                        }
+                    }));
+            }
+
+            if (snapshot.ShowBluetooth)
+            {
+                // 専用行で表示中の機器は名前の部分一致で除外し、二重表示を避ける。
+                var excludeFragments = BluetoothExcludeFragments(snapshot);
+                completions.Add(ObservePollAsync(
+                    Task.Run(() => SafePollBluetooth(excludeFragments), _cts.Token),
+                    bluetooth =>
+                    {
+                        results.Bluetooth = bluetooth;
+                        _lastBluetooth = bluetooth;
+                        _bluetoothLines = FormatBluetooth(bluetooth);
+                        if (first)
+                        {
+                            Log.Info($"Bluetooth 取得完了: {bluetooth.Devices.Count} 件" +
+                                     (bluetooth.Error is null ? "" : $" エラー={bluetooth.Error}"));
+                        }
+
+                        AfterDevicePoll(snapshot, results);
+                        if (_settings.ShowBluetooth)
+                        {
+                            CheckBluetoothLowBattery(snapshot, bluetooth);
+                        }
+                    }));
+            }
+
+            // 全機器の取得が終わるまで待つ。表示への反映は上の
+            // ObservePollAsync が機器ごとに済ませている。
+            await Task.WhenAll(completions);
+
+            if (_exiting || IsDisposed)
             {
                 return;
             }
-            catch (Exception ex)
-            {
-                Log.Info("INZONE 取得エラー: " + ex);
-                inzone = new InzoneReading { Error = ex.Message };
-            }
 
-            if (first)
-            {
-                Log.Info($"INZONE 取得完了: L={inzone.Left} R={inzone.Right} Case={inzone.Case} " +
-                         $"送信機={(inzone.TransmitterFound ? "あり" : "なし")}");
-            }
-
-            var maya = await Task.Run(() => SafePoll(_maya.Poll, "Maya X"), _cts.Token);
-            if (first)
-            {
-                Log.Info($"Maya X 取得完了: {maya.Percent}% 充電={maya.Charging}");
-            }
-
-            var scimitar = await Task.Run(() => SafePoll(_scimitar.Poll, "Scimitar"), _cts.Token);
-            if (first)
-            {
-                Log.Info($"Scimitar 取得完了: {scimitar.Percent}% 充電={scimitar.Charging}");
-            }
-
-            // ここは UI スレッド（タイマー／メニューから開始した await の継続）。
-            _inzoneLine = FormatInzone(inzone);
-            _mayaLine = FormatMouse("Maya X", maya);
-            _scimitarLine = FormatMouse("Scimitar", scimitar);
-            Invalidate();
-            UpdateTrayText(inzone, maya, scimitar);
-            CheckLowBattery(inzone, maya, scimitar);
             if (first)
             {
                 Log.Info("初回の残量取得が完了し、表示を更新しました");
             }
 
-            Log.Debug($"INZONE L={inzone.Left} R={inzone.Right} Case={inzone.Case} / " +
-                      $"Maya={maya.Percent} / Scimitar={scimitar.Percent}");
+            Log.Debug($"INZONE L={results.Inzone.Left} R={results.Inzone.Right} " +
+                      $"Case={results.Inzone.Case} / " +
+                      $"Maya={results.Maya.Percent} / Scimitar={results.Scimitar.Percent} / " +
+                      $"Rival3={results.Rival3.Percent} / " +
+                      $"Xbox={results.Xbox.Band} / DualSense={results.DualSense.Percent} / " +
+                      $"Bluetooth={results.Bluetooth.Devices.Count}件");
         }
         catch (OperationCanceledException)
         {
@@ -596,6 +1026,53 @@ internal sealed class WidgetForm : Form
         {
             _polling = false;
             _firstPollDone = true;
+            if (_refreshQueued && !_exiting)
+            {
+                _refreshQueued = false;
+                _ = PollNowAsync();
+            }
+        }
+    }
+
+    /// <summary>
+    /// 1機器分の取得完了を待って、結果を UI へ反映する。
+    /// PollNowAsync は UI スレッドから始まるため、await の継続は
+    /// UI スレッドに戻る（ConfigureAwait(false) は付けない）。
+    /// </summary>
+    private async Task ObservePollAsync<T>(Task<T> pollTask, Action<T> apply)
+    {
+        var reading = await pollTask;
+        if (_exiting || IsDisposed)
+        {
+            return;
+        }
+
+        apply(reading);
+    }
+
+    /// <summary>1機器分の反映後に行う共通処理（高さ・再描画・トレイ表示）。</summary>
+    private void AfterDevicePoll(PollSettings snapshot, PollResults results)
+    {
+        // Bluetooth の行数は取得結果で変わるため、ここでも高さを合わせる。
+        AdjustHeightForRowCount();
+        Invalidate();
+        UpdateTrayText(snapshot, results);
+    }
+
+    private async Task<InzoneReading> PollInzoneAsync()
+    {
+        try
+        {
+            return await _inzone.PollAsync(_cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Log.Info("INZONE 取得エラー: " + ex);
+            return new InzoneReading { Error = ex.Message };
         }
     }
 
@@ -611,6 +1088,96 @@ internal sealed class WidgetForm : Form
             return new MouseReading { Error = ex.Message };
         }
     }
+
+    private static ControllerReading SafePollController(
+        Func<ControllerReading> poll, string name)
+    {
+        try
+        {
+            return poll();
+        }
+        catch (Exception ex)
+        {
+            Log.Info($"{name} 取得エラー: {ex}");
+            return new ControllerReading { Error = ex.Message };
+        }
+    }
+
+    private BluetoothReading SafePollBluetooth(IReadOnlyCollection<string> excludeFragments)
+    {
+        try
+        {
+            return _bluetooth.Poll(excludeFragments);
+        }
+        catch (Exception ex)
+        {
+            Log.Info($"Bluetooth 取得エラー: {ex}");
+            return new BluetoothReading { Error = ex.Message };
+        }
+    }
+
+    /// <summary>
+    /// Bluetooth の汎用表示から除外する名前の断片。
+    /// 専用行で表示中の機器が Bluetooth 接続でも見つかる場合の二重表示防止。
+    /// </summary>
+    private static List<string> BluetoothExcludeFragments(PollSettings snapshot)
+    {
+        var fragments = new List<string>();
+        if (snapshot.ShowInzone)
+        {
+            fragments.Add("INZONE");
+        }
+
+        if (snapshot.ShowMayaX)
+        {
+            fragments.Add("Maya");
+        }
+
+        if (snapshot.ShowScimitar)
+        {
+            fragments.Add("Scimitar");
+        }
+
+        if (snapshot.ShowRival3)
+        {
+            fragments.Add("Rival");
+        }
+
+        if (snapshot.ShowXbox)
+        {
+            fragments.Add("Xbox");
+        }
+
+        if (snapshot.ShowDualSense)
+        {
+            fragments.Add("DualSense");
+            fragments.Add("Wireless Controller");
+        }
+
+        return fragments;
+    }
+
+    private static List<(string, Color)> FormatBluetooth(BluetoothReading r)
+    {
+        if (r.Devices.Count == 0)
+        {
+            return new List<(string, Color)>
+            {
+                r.Error is null
+                    ? ("Bluetooth  未接続", Color.Gray)
+                    : ("Bluetooth  取得待ち…", Color.Gray),
+            };
+        }
+
+        return r.Devices
+            .Select(d => ($"{TruncateName(d.Name)}  {d.Percent}%",
+                ColorFor(d.Percent, charging: false)))
+            .ToList();
+    }
+
+    /// <summary>長い機器名はウィジェットからはみ出さないよう切り詰める。</summary>
+    private static string TruncateName(string name)
+        => name.Length <= 28 ? name : name[..27] + "…";
 
     private static (string, Color) FormatInzone(InzoneReading r)
     {
@@ -641,6 +1208,37 @@ internal sealed class WidgetForm : Form
         return ($"{name}  {percent}%{mark}", ColorFor(percent, r.Charging || r.Full));
     }
 
+    private static (string, Color) FormatController(string name, ControllerReading r)
+    {
+        if (r.Percent is { } percent)
+        {
+            var mark = r.Charging || r.Full ? " ⚡" : "";
+            return ($"{name}  {percent}%{mark}", ColorFor(percent, r.Charging || r.Full));
+        }
+
+        if (r.Band is { } band)
+        {
+            // Xbox は4段階しか取れないため、% ではなく段階で表示する。
+            var (text, color) = band switch
+            {
+                BatteryBand.Empty => ("空", Color.FromArgb(255, 90, 90)),
+                BatteryBand.Low => ("低", Color.FromArgb(255, 170, 60)),
+                BatteryBand.Medium => ("中", Color.FromArgb(240, 240, 240)),
+                _ => ("満", Color.FromArgb(240, 240, 240)),
+            };
+            return ($"{name}  {text}", color);
+        }
+
+        if (r.Wired)
+        {
+            return ($"{name}  有線", Color.FromArgb(240, 240, 240));
+        }
+
+        return r.Connected == true
+            ? ($"{name}  取得待ち…", Color.Gray)
+            : ($"{name}  未接続", Color.Gray);
+    }
+
     /// <summary>表示色: 充電中は通常色、それ以外は 20%以下=橙 / 10%以下=赤。</summary>
     private static Color ColorFor(int percent, bool charging)
     {
@@ -657,23 +1255,54 @@ internal sealed class WidgetForm : Form
         };
     }
 
-    private void UpdateTrayText(InzoneReading inzone, MouseReading maya, MouseReading scimitar)
+    private void UpdateTrayText(PollSettings snapshot, PollResults results)
     {
         static string Fmt(int? v) => v is { } n ? $"{n}%" : "--";
         var parts = new List<string>();
-        if (_settings.ShowInzone)
+        if (snapshot.ShowInzone && _settings.ShowInzone)
         {
-            parts.Add($"INZONE L{Fmt(inzone.Left)} R{Fmt(inzone.Right)}");
+            parts.Add($"INZONE L{Fmt(results.Inzone.Left)} R{Fmt(results.Inzone.Right)}");
         }
 
-        if (_settings.ShowMayaX)
+        if (snapshot.ShowMayaX && _settings.ShowMayaX)
         {
-            parts.Add($"Maya {Fmt(maya.Percent)}");
+            parts.Add($"Maya {Fmt(results.Maya.Percent)}");
         }
 
-        if (_settings.ShowScimitar)
+        if (snapshot.ShowScimitar && _settings.ShowScimitar)
         {
-            parts.Add($"Scimitar {Fmt(scimitar.Percent)}");
+            parts.Add($"Scimitar {Fmt(results.Scimitar.Percent)}");
+        }
+
+        if (snapshot.ShowRival3 && _settings.ShowRival3)
+        {
+            parts.Add($"Rival 3 {Fmt(results.Rival3.Percent)}");
+        }
+
+        if (snapshot.ShowXbox && _settings.ShowXbox)
+        {
+            var xboxText = results.Xbox.Band switch
+            {
+                BatteryBand.Empty => "空",
+                BatteryBand.Low => "低",
+                BatteryBand.Medium => "中",
+                BatteryBand.Full => "満",
+                _ => results.Xbox.Wired ? "有線" : "--",
+            };
+            parts.Add($"Xbox {xboxText}");
+        }
+
+        if (snapshot.ShowDualSense && _settings.ShowDualSense)
+        {
+            parts.Add($"DualSense {Fmt(results.DualSense.Percent)}");
+        }
+
+        if (snapshot.ShowBluetooth && _settings.ShowBluetooth)
+        {
+            foreach (var device in results.Bluetooth.Devices)
+            {
+                parts.Add($"{device.Name} {device.Percent}%");
+            }
         }
 
         var text = parts.Count > 0 ? string.Join(" / ", parts) : "DeviceBatteryWidget";
@@ -681,12 +1310,14 @@ internal sealed class WidgetForm : Form
     }
 
     /// <summary>
-    /// 低残量通知。しきい値以下になったら1回だけバルーン通知し、
-    /// 充電開始またはしきい値を上回るまで再通知しない。
+    /// 低残量通知（機器ごと）。しきい値以下になったら1回だけ
+    /// バルーン通知し、充電開始またはしきい値を上回るまで再通知しない。
+    /// 並行取得で終わった機器から順に判定する。非表示の機器は
+    /// 取得自体をしないため、ここにも来ない。
     /// </summary>
-    private void CheckLowBattery(InzoneReading inzone, MouseReading maya, MouseReading scimitar)
+    private void CheckInzoneLowBattery(PollSettings snapshot, InzoneReading inzone)
     {
-        if (!_settings.NotifyLowBattery)
+        if (!snapshot.NotifyLowBattery || !_settings.NotifyLowBattery)
         {
             return;
         }
@@ -699,31 +1330,70 @@ internal sealed class WidgetForm : Form
                 inzoneMin = inzoneMin is { } current ? Math.Min(current, n) : n;
             }
         }
-        // 非表示の機器は通知しない（表示を戻せば次回から対象になる）。
-        if (_settings.ShowInzone)
-        {
-            CheckOne("INZONE Buds", inzoneMin, charging: false);
-        }
 
-        if (_settings.ShowMayaX)
-        {
-            CheckOne("Maya X", maya.Percent, maya.Charging || maya.Full);
-        }
-
-        if (_settings.ShowScimitar)
-        {
-            CheckOne("Scimitar", scimitar.Percent, scimitar.Charging || scimitar.Full);
-        }
+        CheckOne(snapshot, "INZONE Buds", inzoneMin, charging: false);
     }
 
-    private void CheckOne(string name, int? percent, bool charging)
+    private void CheckMouseLowBattery(
+        PollSettings snapshot, string name, MouseReading reading)
     {
-        if (percent is not { } value)
+        if (!snapshot.NotifyLowBattery || !_settings.NotifyLowBattery)
         {
             return;
         }
 
-        if (charging || value > _settings.LowBatteryThreshold)
+        CheckOne(snapshot, name, reading.Percent, reading.Charging || reading.Full);
+    }
+
+    private void CheckBluetoothLowBattery(
+        PollSettings snapshot, BluetoothReading bluetooth)
+    {
+        if (!snapshot.NotifyLowBattery || !_settings.NotifyLowBattery)
+        {
+            return;
+        }
+
+        // 機器ごとに1回だけ通知する。見つからなくなった機器の
+        // 通知済み状態は消し、次に低残量で現れたら改めて通知する。
+        // この後始末は Bluetooth の取得が終わったときにだけ行う
+        // （他の機器の完了時に行うと、まだ取得中の Bluetooth 機器の
+        // 通知済み状態を消して二重通知になるため）。
+        var presentKeys = new HashSet<string>();
+        foreach (var device in bluetooth.Devices)
+        {
+            var key = "Bluetooth:" + device.Name;
+            presentKeys.Add(key);
+            CheckOne(snapshot, key, device.Percent,
+                charging: false, displayName: device.Name);
+        }
+
+        foreach (var key in _lowNotified.Keys
+                     .Where(k => k.StartsWith("Bluetooth:", StringComparison.Ordinal)
+                                 && !presentKeys.Contains(k))
+                     .ToList())
+        {
+            _lowNotified.Remove(key);
+        }
+    }
+
+    /// <summary>
+    /// Xbox の低残量通知。段階が「低」または「空」になったら1回だけ通知し、
+    /// 「中」以上に戻るか未接続になるまで再通知しない。
+    /// </summary>
+    private void CheckXboxBand(ControllerReading xbox)
+    {
+        const string name = "Xbox コントローラー";
+        if (xbox.Band is not { } band)
+        {
+            if (xbox.Connected == false)
+            {
+                _lowNotified[name] = false;
+            }
+
+            return;
+        }
+
+        if (band is BatteryBand.Medium or BatteryBand.Full)
         {
             _lowNotified[name] = false;
             return;
@@ -735,10 +1405,39 @@ internal sealed class WidgetForm : Form
         }
 
         _lowNotified[name] = true;
+        var text = band == BatteryBand.Empty ? "空" : "低";
+        _lastBalloonWasUpdate = false;
         _tray.ShowBalloonTip(8000, "バッテリー残量低下",
-            $"{name} の残量が {value}% です。充電をおすすめします。",
+            $"{name} の残量が「{text}」です。充電または電池交換をおすすめします。",
             ToolTipIcon.Warning);
-        Log.Info($"低残量通知: {name} {value}%");
+        Log.Info($"低残量通知: {name} 段階={band}");
+    }
+
+    private void CheckOne(PollSettings snapshot, string name, int? percent, bool charging,
+        string? displayName = null)
+    {
+        if (percent is not { } value)
+        {
+            return;
+        }
+
+        if (charging || value > snapshot.LowBatteryThreshold)
+        {
+            _lowNotified[name] = false;
+            return;
+        }
+
+        if (_lowNotified.TryGetValue(name, out var notified) && notified)
+        {
+            return;
+        }
+
+        _lowNotified[name] = true;
+        _lastBalloonWasUpdate = false;
+        _tray.ShowBalloonTip(8000, "バッテリー残量低下",
+            $"{displayName ?? name} の残量が {value}% です。充電をおすすめします。",
+            ToolTipIcon.Warning);
+        Log.Info($"低残量通知: {displayName ?? name} {value}%");
     }
 
     protected override void Dispose(bool disposing)

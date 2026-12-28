@@ -776,3 +776,189 @@ internal sealed class ScimitarPoller
         }
     }
 }
+
+/// <summary>
+/// SteelSeries Rival 3 Wireless（実験的対応・実機未検証）。
+/// 2.4GHzレシーバ Gen 2 PID 1872 / Gen 1 PID 1830、VID 1038。
+/// ベンダーインターフェース（interface 3）へ出力レポート AA 01 を送ると、
+/// 約80ms後に [残量%] [?] [充電フラグ] [0パディング…] の入力レポートが返る
+/// （公開されている rivalcfg / Linux カーネルのプロトコル情報に基づく）。
+/// マウスがオフ／スリープ中は応答がない。
+/// Windows ではレポートID 0 を先頭に付けて送る（応答側の先頭 0x00 は
+/// HidReportSession.TryRead が落とす）。
+/// マウス／キーボードのコレクションには触らず、ベンダーUsagePageの
+/// インターフェースだけを対象にする。
+/// </summary>
+internal sealed class Rival3Poller
+{
+    private const int VendorId = 0x1038;
+    private static readonly int[] ReceiverPids = { 0x1872, 0x1830 };
+    private const int TimeoutMs = 500;
+
+    private MouseReading _last = new();
+    private int _consecutiveFailures;
+    private string? _lastGoodPath;
+
+    public MouseReading Poll()
+    {
+        var candidates = new List<HidDevice>();
+        foreach (var pid in ReceiverPids)
+        {
+            try
+            {
+                foreach (var device in Hid.Enumerate(VendorId, pid))
+                {
+                    // ベンダーコレクションのみ（マウス/キーボード入力には触らない）。
+                    // 応答は最低3バイト＋レポートIDぶんの長さが必要。
+                    if (device.UsagePage >= 0xFF00
+                        && device.InputLength >= 4
+                        && device.OutputLength >= 3)
+                    {
+                        candidates.Add(device);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Debug("Rival 3 列挙失敗: " + ex.Message);
+            }
+        }
+
+        candidates.Sort((a, b) => Rank(a).CompareTo(Rank(b)));
+        Log.Debug($"Rival 3 候補: {candidates.Count}件 " +
+                  string.Join(", ", candidates.Select(d =>
+                      $"usage={d.UsagePage:X4}/{d.Usage:X4} in={d.InputLength} out={d.OutputLength}")));
+
+        string? lastError = null;
+        foreach (var device in candidates)
+        {
+            if (!HidReportSession.TryOpen(device, out var session, out var openError)
+                || session is null)
+            {
+                lastError = $"HIDを開けませんでした (Win32 {openError})";
+                continue;
+            }
+
+            using (session)
+            {
+                if (TryQuery(session, out var percent, out var charging))
+                {
+                    _lastGoodPath = device.Path;
+                    _consecutiveFailures = 0;
+                    _last = new MouseReading
+                    {
+                        Percent = percent,
+                        Charging = charging,
+                        DongleFound = true,
+                        Connected = true,
+                        UpdatedAt = DateTimeOffset.Now,
+                    };
+                    return _last;
+                }
+
+                lastError = "応答なし（スリープ/OFF、またはインターフェース使用中）";
+            }
+        }
+
+        return NoReading(candidates.Count > 0, candidates.Count > 0 ? lastError : null);
+    }
+
+    private int Rank(HidDevice device)
+    {
+        if (device.Path == _lastGoodPath)
+        {
+            return 0;
+        }
+
+        // 公開情報ではベンダーインターフェースは interface 3。
+        return device.Path.Contains("mi_03", StringComparison.OrdinalIgnoreCase) ? 1 : 2;
+    }
+
+    private MouseReading NoReading(bool dongleFound, string? error)
+    {
+        if (!dongleFound)
+        {
+            _consecutiveFailures = 0;
+            _last = new MouseReading
+            {
+                DongleFound = false,
+                Connected = false,
+                Error = error,
+            };
+            return _last;
+        }
+
+        // 一時的な失敗は1回だけ前回値を保持（表示のちらつき防止）。
+        _consecutiveFailures++;
+        if (_consecutiveFailures >= 2)
+        {
+            _last = new MouseReading { DongleFound = true, Connected = false, Error = error };
+        }
+        else
+        {
+            _last = _last with { DongleFound = true, Error = error };
+        }
+
+        return _last;
+    }
+
+    private static bool TryQuery(HidReportSession session, out int percent, out bool charging)
+    {
+        percent = 0;
+        charging = false;
+
+        session.Flush();
+        // レポートID 0 ＋ AA 01（残量問い合わせ）。
+        if (!session.TryWrite(new byte[] { 0x00, 0xAA, 0x01 }, TimeoutMs, out var writeError))
+        {
+            Log.Debug($"Rival 3 送信失敗: error={writeError}");
+            return false;
+        }
+
+        var deadline = DateTimeOffset.UtcNow + TimeSpan.FromMilliseconds(TimeoutMs);
+        while (true)
+        {
+            var remaining = (int)(deadline - DateTimeOffset.UtcNow).TotalMilliseconds;
+            if (remaining <= 0 || !session.TryRead(remaining, out var reply, out _))
+            {
+                return false;
+            }
+
+            Log.Debug("Rival 3 入力: " +
+                      Convert.ToHexString(reply.AsSpan(0, Math.Min(reply.Length, 12))));
+
+            if (TryParse(reply, out percent, out charging))
+            {
+                Log.Debug($"Rival 3 応答: percent={percent} charging={charging}");
+                return true;
+            }
+            // 形の合わないレポートは読み捨てて、期限まで待ち続ける。
+        }
+    }
+
+    /// <summary>
+    /// 応答の形を検証する: [0]=残量0..100、[2]=充電フラグ0/1、[3..]=全て0。
+    /// 応答にはコマンドのエコーが無いため、形が合うものだけを受け付ける。
+    /// </summary>
+    private static bool TryParse(byte[] reply, out int percent, out bool charging)
+    {
+        percent = 0;
+        charging = false;
+        if (reply.Length < 3 || reply[0] > 100 || reply[2] > 1)
+        {
+            return false;
+        }
+
+        for (var i = 3; i < reply.Length; i++)
+        {
+            if (reply[i] != 0)
+            {
+                return false;
+            }
+        }
+
+        percent = reply[0];
+        charging = reply[2] == 1;
+        return true;
+    }
+}

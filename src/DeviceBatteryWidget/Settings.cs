@@ -33,11 +33,50 @@ internal sealed class Settings
     /// <summary>Scimitar の行を表示するか（既定 ON）。</summary>
     public bool ShowScimitar { get; set; } = true;
 
+    /// <summary>
+    /// Rival 3 Wireless の行を表示するか（実験的対応・実機未検証のため既定 OFF）。
+    /// オフの間は機器への問い合わせ自体を行わない。
+    /// </summary>
+    public bool ShowRival3 { get; set; }
+
+    /// <summary>
+    /// Xbox コントローラーの行を表示するか（実験的対応・実機未検証のため既定 OFF）。
+    /// オフの間は問い合わせ自体を行わない。
+    /// </summary>
+    public bool ShowXbox { get; set; }
+
+    /// <summary>
+    /// DualSense（PS5コントローラー）の行を表示するか
+    /// （実験的対応・実機未検証のため既定 OFF）。
+    /// オフの間は機器への問い合わせ自体を行わない。
+    /// </summary>
+    public bool ShowDualSense { get; set; }
+
+    /// <summary>
+    /// Bluetooth 機器の行を表示するか（実験的対応・実機未検証のため既定 OFF）。
+    /// Windows に残量を報告している機器が、見つかった分だけ行になる。
+    /// オフの間は列挙自体を行わない。
+    /// </summary>
+    public bool ShowBluetooth { get; set; }
+
     /// <summary>低残量通知を使うか。</summary>
     public bool NotifyLowBattery { get; set; } = true;
 
     /// <summary>低残量通知のしきい値（%）。この値以下になったら1回だけ通知する。</summary>
     public int LowBatteryThreshold { get; set; } = 20;
+
+    /// <summary>
+    /// 起動時に新しいバージョンが公開されていないか確認するか（既定 ON）。
+    /// 確認は GitHub の最新リリース情報への問い合わせのみで、
+    /// 自動ダウンロードはしない。手動確認はメニューからいつでも可能。
+    /// </summary>
+    public bool CheckUpdatesOnStartup { get; set; } = true;
+
+    /// <summary>
+    /// 既に通知した新しいバージョン（"1.3.0" 形式）。
+    /// 同じバージョンで起動のたびに通知しないための記録。
+    /// </summary>
+    public string? LastNotifiedUpdateVersion { get; set; }
 
     // ウィンドウ位置・サイズ（null のときは初回起動として右下に置く）
     public int? Left { get; set; }

@@ -2,8 +2,10 @@ namespace DeviceBatteryWidget;
 
 /// <summary>
 /// DeviceBatteryWidget
-/// INZONE Buds / Maya X / Scimitar Elite Wireless SE の残量を、
-/// デスクトップ上の小さな半透明ウィジェット（機器ごとに最大3行、表示は設定で選択可）で常時表示する。
+/// INZONE Buds / Maya X / Scimitar Elite Wireless SE の残量と、
+/// Rival 3 Wireless / Xbox コントローラー / DualSense（いずれも実験的対応）の
+/// 残量を、デスクトップ上の小さな半透明ウィジェット
+/// （機器ごとに最大6行、表示は設定で選択可）で常時表示する。
 /// ゲームとは独立して動作するデスクトップアプリ。
 ///
 /// 使い方:
@@ -49,7 +51,8 @@ internal static class Program
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
-            Log.Info("DeviceBatteryWidget 起動" + (Log.Verbose ? "（verbose）" : "")
+            Log.Info($"DeviceBatteryWidget v{UpdateChecker.CurrentVersionText} 起動"
+                     + (Log.Verbose ? "（verbose）" : "")
                      + (noPoll ? "（--no-poll: 残量取得なし）" : ""));
             var settings = Settings.Load();
             Log.Info($"設定: 最前面={settings.AlwaysOnTop} クリック透過={settings.ClickThrough} " +

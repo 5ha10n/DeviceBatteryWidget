@@ -20,7 +20,7 @@ internal sealed class SettingsForm : Form
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(360, 560);
+        ClientSize = new Size(360, 720);
         Font = new Font("Yu Gothic UI", 10f);
 
         var layout = new TableLayoutPanel
@@ -39,6 +39,14 @@ internal sealed class SettingsForm : Form
             v => settings.ShowMayaX = v);
         AddCheckBox(layout, "Scimitar", settings.ShowScimitar,
             v => settings.ShowScimitar = v);
+        AddCheckBox(layout, "Rival 3 Wireless（実験的）", settings.ShowRival3,
+            v => settings.ShowRival3 = v);
+        AddCheckBox(layout, "Xbox コントローラー（実験的）", settings.ShowXbox,
+            v => settings.ShowXbox = v);
+        AddCheckBox(layout, "DualSense / PS5（実験的）", settings.ShowDualSense,
+            v => settings.ShowDualSense = v);
+        AddCheckBox(layout, "Bluetooth機器（実験的）", settings.ShowBluetooth,
+            v => settings.ShowBluetooth = v);
 
         AddSection(layout, "動作");
         AddCheckBox(layout, "常に最前面に表示する", settings.AlwaysOnTop,
@@ -53,6 +61,9 @@ internal sealed class SettingsForm : Form
             });
         AddCheckBox(layout, "低残量を通知する", settings.NotifyLowBattery,
             v => settings.NotifyLowBattery = v);
+        AddCheckBox(layout, "起動時にアップデートを確認する",
+            settings.CheckUpdatesOnStartup,
+            v => settings.CheckUpdatesOnStartup = v);
 
         AddSlider(layout, "背景の不透明度", settings.OpacityPercent, 10, 100, "%",
             v => settings.OpacityPercent = v);
@@ -71,6 +82,15 @@ internal sealed class SettingsForm : Form
             Margin = new Padding(0, 12, 0, 0),
         };
         layout.Controls.Add(note);
+
+        var version = new Label
+        {
+            Text = $"バージョン {UpdateChecker.CurrentVersionText}",
+            AutoSize = true,
+            ForeColor = Color.DimGray,
+            Margin = new Padding(0, 12, 0, 0),
+        };
+        layout.Controls.Add(version);
 
         var close = new Button
         {
