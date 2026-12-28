@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 namespace DeviceBatteryWidget;
 
 /// <summary>
-/// デスクトップ上の半透明バッテリーウィジェット（縦3行）。
+/// デスクトップ上の半透明バッテリーウィジェット（機器ごとに最大3行、表示は設定で選択可）。
 ///
 /// 描画は通常の Form + Opacity + OnPaint。
 /// 以前は UpdateLayeredWindow + Bitmap.GetHbitmap で描いていたが、
@@ -32,12 +32,13 @@ internal sealed class WidgetForm : Form
     private readonly Dictionary<string, bool> _lowNotified = new();
     private readonly System.Windows.Forms.Timer _pollTimer = new();
 
-    private (string Text, Color Color)[] _lines =
-    {
-        ("INZONE  取得中…", Color.Gray),
-        ("Maya X  取得中…", Color.Gray),
-        ("Scimitar  取得中…", Color.Gray),
-    };
+    // 機器ごとの表示行。表示するかどうかは設定（ShowInzone 等）で決まる。
+    private (string Text, Color Color) _inzoneLine = ("INZONE  取得中…", Color.Gray);
+    private (string Text, Color Color) _mayaLine = ("Maya X  取得中…", Color.Gray);
+    private (string Text, Color Color) _scimitarLine = ("Scimitar  取得中…", Color.Gray);
+
+    // 前回の表示行数。行数が変わったときだけ高さを増減するために覚えておく。
+    private int _lastVisibleRowCount;
 
     private bool _polling;
     private bool _firstPollDone;
@@ -50,13 +51,12 @@ internal sealed class WidgetForm : Form
         _noPoll = noPoll;
         if (noPoll)
         {
-            _lines = new[]
-            {
-                ("INZONE  取得停止中", Color.Gray),
-                ("Maya X  取得停止中", Color.Gray),
-                ("Scimitar  取得停止中", Color.Gray),
-            };
+            _inzoneLine = ("INZONE  取得停止中", Color.Gray);
+            _mayaLine = ("Maya X  取得停止中", Color.Gray);
+            _scimitarLine = ("Scimitar  取得停止中", Color.Gray);
         }
+
+        _lastVisibleRowCount = VisibleRowCount();
 
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
@@ -167,7 +167,61 @@ internal sealed class WidgetForm : Form
         TopMost = _settings.AlwaysOnTop;
         Opacity = EffectiveOpacity(_settings);
         ApplyClickThroughStyle();
+        AdjustHeightForRowCount();
         Invalidate();
+    }
+
+    /// <summary>設定で表示する機器の数（0〜3）。</summary>
+    private int VisibleRowCount() =>
+        (_settings.ShowInzone ? 1 : 0) +
+        (_settings.ShowMayaX ? 1 : 0) +
+        (_settings.ShowScimitar ? 1 : 0);
+
+    /// <summary>
+    /// 表示行数が変わったときだけ、増減した行数ぶん高さを調整する。
+    /// 手動リサイズした大きさ自体は尊重し、それ以外のときは触らない。
+    /// 全機器オフのときはプレースホルダー1行ぶんとして数える。
+    /// </summary>
+    private void AdjustHeightForRowCount()
+    {
+        var rows = Math.Max(1, VisibleRowCount());
+        var delta = rows - Math.Max(1, _lastVisibleRowCount);
+        _lastVisibleRowCount = VisibleRowCount();
+        if (delta == 0)
+        {
+            return;
+        }
+
+        var lineHeight = (int)Math.Round(_settings.FontSize * 1.45f);
+        Height = Math.Clamp(Height + delta * lineHeight, MinimumSize.Height, 600);
+        _settings.Height = Height;
+    }
+
+    /// <summary>実際に描く行の一覧。全機器オフなら案内1行だけ返す。</summary>
+    private List<(string Text, Color Color)> VisibleLines()
+    {
+        var lines = new List<(string Text, Color Color)>();
+        if (_settings.ShowInzone)
+        {
+            lines.Add(_inzoneLine);
+        }
+
+        if (_settings.ShowMayaX)
+        {
+            lines.Add(_mayaLine);
+        }
+
+        if (_settings.ShowScimitar)
+        {
+            lines.Add(_scimitarLine);
+        }
+
+        if (lines.Count == 0)
+        {
+            lines.Add(("表示する機器が選ばれていません", Color.Gray));
+        }
+
+        return lines;
     }
 
     private void ApplyClickThroughStyle()
@@ -375,10 +429,11 @@ internal sealed class WidgetForm : Form
 
         using var font = new Font("Yu Gothic UI", _settings.FontSize,
             FontStyle.Bold, GraphicsUnit.Pixel);
+        var lines = VisibleLines();
         var lineHeight = _settings.FontSize * 1.45f;
-        var totalHeight = lineHeight * _lines.Length;
+        var totalHeight = lineHeight * lines.Count;
         var y = Math.Max(4f, (Height - totalHeight) / 2f);
-        foreach (var (text, color) in _lines)
+        foreach (var (text, color) in lines)
         {
             using var brush = new SolidBrush(color);
             g.DrawString(text, font, brush, 12f, y);
@@ -515,12 +570,9 @@ internal sealed class WidgetForm : Form
             }
 
             // ここは UI スレッド（タイマー／メニューから開始した await の継続）。
-            _lines = new[]
-            {
-                FormatInzone(inzone),
-                FormatMouse("Maya X", maya),
-                FormatMouse("Scimitar", scimitar),
-            };
+            _inzoneLine = FormatInzone(inzone);
+            _mayaLine = FormatMouse("Maya X", maya);
+            _scimitarLine = FormatMouse("Scimitar", scimitar);
             Invalidate();
             UpdateTrayText(inzone, maya, scimitar);
             CheckLowBattery(inzone, maya, scimitar);
@@ -608,8 +660,23 @@ internal sealed class WidgetForm : Form
     private void UpdateTrayText(InzoneReading inzone, MouseReading maya, MouseReading scimitar)
     {
         static string Fmt(int? v) => v is { } n ? $"{n}%" : "--";
-        var text = $"INZONE L{Fmt(inzone.Left)} R{Fmt(inzone.Right)} / " +
-                   $"Maya {Fmt(maya.Percent)} / Scimitar {Fmt(scimitar.Percent)}";
+        var parts = new List<string>();
+        if (_settings.ShowInzone)
+        {
+            parts.Add($"INZONE L{Fmt(inzone.Left)} R{Fmt(inzone.Right)}");
+        }
+
+        if (_settings.ShowMayaX)
+        {
+            parts.Add($"Maya {Fmt(maya.Percent)}");
+        }
+
+        if (_settings.ShowScimitar)
+        {
+            parts.Add($"Scimitar {Fmt(scimitar.Percent)}");
+        }
+
+        var text = parts.Count > 0 ? string.Join(" / ", parts) : "DeviceBatteryWidget";
         _tray.Text = text.Length <= 63 ? text : text[..63];
     }
 
@@ -632,9 +699,21 @@ internal sealed class WidgetForm : Form
                 inzoneMin = inzoneMin is { } current ? Math.Min(current, n) : n;
             }
         }
-        CheckOne("INZONE Buds", inzoneMin, charging: false);
-        CheckOne("Maya X", maya.Percent, maya.Charging || maya.Full);
-        CheckOne("Scimitar", scimitar.Percent, scimitar.Charging || scimitar.Full);
+        // 非表示の機器は通知しない（表示を戻せば次回から対象になる）。
+        if (_settings.ShowInzone)
+        {
+            CheckOne("INZONE Buds", inzoneMin, charging: false);
+        }
+
+        if (_settings.ShowMayaX)
+        {
+            CheckOne("Maya X", maya.Percent, maya.Charging || maya.Full);
+        }
+
+        if (_settings.ShowScimitar)
+        {
+            CheckOne("Scimitar", scimitar.Percent, scimitar.Charging || scimitar.Full);
+        }
     }
 
     private void CheckOne(string name, int? percent, bool charging)

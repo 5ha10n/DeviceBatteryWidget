@@ -20,7 +20,7 @@ internal sealed class SettingsForm : Form
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(360, 430);
+        ClientSize = new Size(360, 560);
         Font = new Font("Yu Gothic UI", 10f);
 
         var layout = new TableLayoutPanel
@@ -32,6 +32,15 @@ internal sealed class SettingsForm : Form
         };
         Controls.Add(layout);
 
+        AddSection(layout, "表示する機器");
+        AddCheckBox(layout, "INZONE Buds", settings.ShowInzone,
+            v => settings.ShowInzone = v);
+        AddCheckBox(layout, "Maya X", settings.ShowMayaX,
+            v => settings.ShowMayaX = v);
+        AddCheckBox(layout, "Scimitar", settings.ShowScimitar,
+            v => settings.ShowScimitar = v);
+
+        AddSection(layout, "動作");
         AddCheckBox(layout, "常に最前面に表示する", settings.AlwaysOnTop,
             v => settings.AlwaysOnTop = v);
         AddCheckBox(layout, "クリック透過（マウス操作を受け付けない）",
@@ -73,6 +82,18 @@ internal sealed class SettingsForm : Form
         layout.Controls.Add(close);
 
         _loading = false;
+    }
+
+    private static void AddSection(TableLayoutPanel layout, string text)
+    {
+        var label = new Label
+        {
+            Text = text,
+            AutoSize = true,
+            Font = new Font("Yu Gothic UI", 10f, FontStyle.Bold),
+            Margin = new Padding(0, 12, 0, 2),
+        };
+        layout.Controls.Add(label);
     }
 
     private void AddCheckBox(TableLayoutPanel layout, string text, bool value,

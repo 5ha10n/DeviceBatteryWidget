@@ -24,6 +24,15 @@ internal sealed class Settings
     /// <summary>Windows 起動時の自動起動（HKCU Run キー）。</summary>
     public bool AutoStart { get; set; }
 
+    /// <summary>INZONE Buds の行を表示するか（既定 ON）。</summary>
+    public bool ShowInzone { get; set; } = true;
+
+    /// <summary>Maya X の行を表示するか（既定 ON）。</summary>
+    public bool ShowMayaX { get; set; } = true;
+
+    /// <summary>Scimitar の行を表示するか（既定 ON）。</summary>
+    public bool ShowScimitar { get; set; } = true;
+
     /// <summary>低残量通知を使うか。</summary>
     public bool NotifyLowBattery { get; set; } = true;
 
