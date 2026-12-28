@@ -30,6 +30,7 @@ internal sealed class WidgetForm : Form
     private readonly CancellationTokenSource _cts = new();
     private readonly NotifyIcon _tray;
     private readonly ContextMenuStrip _menu;
+    private bool _menuFromTray;
     private readonly ToolStripMenuItem _menuShowHide;
     private readonly ToolStripMenuItem _menuTopMost;
     private readonly ToolStripMenuItem _menuClickThrough;
@@ -153,12 +154,22 @@ internal sealed class WidgetForm : Form
             _menuClickThrough.Checked = _settings.ClickThrough;
         };
 
+        // NotifyIcon.ContextMenuStrip に任せると、PerMonitorV2 の
+        // マルチモニター環境（モニターごとに拡大率が違う）で
+        // メニューの表示位置がずれることがある。右クリックを自前で
+        // 拾い、カーソル位置基準で表示する。
         _tray = new NotifyIcon
         {
             Icon = AppIcon.Load(),
             Text = "DeviceBatteryWidget",
             Visible = true,
-            ContextMenuStrip = _menu,
+        };
+        _tray.MouseUp += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Right)
+            {
+                ShowMenuAtCursor(fromTray: true);
+            }
         };
         _tray.DoubleClick += (_, _) => ToggleVisible();
         _tray.BalloonTipClicked += (_, _) =>
@@ -782,6 +793,70 @@ internal sealed class WidgetForm : Form
         }
     }
 
+    /// <summary>
+    /// メニューをカーソル位置に出す。トレイ・ウィジェット共通。
+    /// NotifyIcon 標準の表示は拡大率の違うモニター構成で位置が
+    /// ずれるため、カーソルのある画面の作業領域内に収まるよう
+    /// 自前で位置を決める（タスクバー際では上／左向きに開く）。
+    /// </summary>
+    private void ShowMenuAtCursor(bool fromTray = false)
+    {
+        if (_menu.Visible)
+        {
+            var sameSource = _menuFromTray == fromTray;
+            _menu.Close();
+            if (sameSource)
+            {
+                return;
+            }
+
+            // 別経路（トレイ⇔ウィジェット）からの右クリックは、
+            // 前のメニューの閉じ処理が終わってから開き直す。
+            // 同じクリックの中で閉じてすぐ開くと、閉じ処理の
+            // 前面化で最前面のウィジェットがメニューより前に
+            // 出て、メニューが裏側に表示されることがある。
+            BeginInvoke(() => ShowMenuNow(fromTray));
+            return;
+        }
+
+        ShowMenuNow(fromTray);
+    }
+
+    private void ShowMenuNow(bool fromTray)
+    {
+        _menuFromTray = fromTray;
+        var cursor = Cursor.Position;
+        var area = Screen.FromPoint(cursor).WorkingArea;
+        var size = _menu.GetPreferredSize(Size.Empty);
+
+        // 既定はカーソルの右下。作業領域からはみ出す側は反転する。
+        var x = cursor.X + size.Width <= area.Right
+            ? cursor.X
+            : cursor.X - size.Width;
+        var y = cursor.Y + size.Height <= area.Bottom
+            ? cursor.Y
+            : cursor.Y - size.Height;
+        x = Math.Clamp(x, area.Left, Math.Max(area.Left, area.Right - size.Width));
+        y = Math.Clamp(y, area.Top, Math.Max(area.Top, area.Bottom - size.Height));
+
+        // トレイから開く場合、自分のウィンドウを前面化しておかないと
+        // メニューが外側クリックで閉じなかったり、背面に出たりする。
+        // 表示後に WM_NULL を送るのは定番の後始末。
+        Native.SetForegroundWindow(Handle);
+        // 所有者をウィジェットにして開く。所有者なしで開くと
+        // 最前面表示のウィジェットより後ろに出ることがある。
+        _menu.Show(this, PointToClient(new Point(x, y)));
+        // 念のため、メニュー自体も最前面帯へ引き上げる。
+        if (_menu.Handle != IntPtr.Zero)
+        {
+            Native.SetWindowPos(
+                _menu.Handle, Native.HwndTopmost, 0, 0, 0, 0,
+                Native.SwpNoMove | Native.SwpNoSize | Native.SwpNoActivate);
+        }
+
+        Native.PostMessage(Handle, Native.WmNull, IntPtr.Zero, IntPtr.Zero);
+    }
+
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
@@ -795,7 +870,7 @@ internal sealed class WidgetForm : Form
         // 通常は WM_NCRBUTTONUP で拾うが、念のための予備経路。
         if (e.Button == MouseButtons.Right && !_settings.ClickThrough)
         {
-            _menu.Show(Cursor.Position);
+            ShowMenuAtCursor();
         }
     }
 
@@ -848,7 +923,7 @@ internal sealed class WidgetForm : Form
                 return;
 
             case wmNcRButtonUp:
-                _menu.Show(Cursor.Position);
+                ShowMenuAtCursor();
                 return;
 
             case wmExitSizeMove:
@@ -1763,5 +1838,25 @@ internal sealed class WidgetForm : Form
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
         public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
+        public const uint WmNull = 0x0000;
+        public static readonly IntPtr HwndTopmost = new(-1);
+        public const uint SwpNoSize = 0x0001;
+        public const uint SwpNoMove = 0x0002;
+        public const uint SwpNoActivate = 0x0010;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetWindowPos(
+            IntPtr hWnd, IntPtr hWndInsertAfter,
+            int x, int y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool PostMessage(
+            IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
     }
 }
