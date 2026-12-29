@@ -50,6 +50,11 @@ internal sealed class WidgetForm : Form
     private SystemUsage? _systemUsage;
     private bool _systemSampling;
     private bool _systemTimerActive;
+    // 現在時刻表示（既定オフ）。秒表示なら1秒ごと、そうでなければ
+    // 次の分の変わり目にだけ更新して、負荷を増やさない。
+    private readonly System.Windows.Forms.Timer _clockTimer = new();
+    private bool _clockTimerActive;
+    private string _clockText = "";
 
     // 機器ごとの表示行。表示するかどうかは設定（ShowInzone 等）で決まる。
     private (string Text, Color Color) _inzoneLine = ("INZONE  取得中…", Color.Gray);
@@ -74,6 +79,10 @@ internal sealed class WidgetForm : Form
 
     // 前回の表示行数。行数が変わったときだけ高さを増減するために覚えておく。
     private int _lastVisibleRowCount;
+
+    // 前回の表示内容の高さ（px）。現在時刻だけ文字サイズが違う場合、
+    // 行数だけでは高さの増減を計算できないためこちらも覚えておく。
+    private int _lastContentHeight;
 
     // 設定画面で表示機器が切り替わったか判定するための前回値
     private int _lastDeviceVisibilityFlags;
@@ -118,6 +127,13 @@ internal sealed class WidgetForm : Form
         _lastVisibleRowCount = settings.SavedRowCount > 0
             ? settings.SavedRowCount
             : SelectedRowEstimate();
+        // 内容の高さが未記録（旧バージョン）なら、行数×通常の行高で
+        // 見積もる。時刻の個別サイズはこの時点では未指定のはずなので
+        // ずれは出ない。
+        _lastContentHeight = settings.SavedContentHeight > 0
+            ? settings.SavedContentHeight
+            : (int)Math.Round(Math.Max(1, _lastVisibleRowCount)
+                * settings.FontSize * 1.45f);
         _lastDeviceVisibilityFlags = DeviceVisibilityFlags();
 
         FormBorderStyle = FormBorderStyle.None;
@@ -217,6 +233,7 @@ internal sealed class WidgetForm : Form
             }
         };
         _systemTimer.Tick += (_, _) => SampleSystemUsage();
+        _clockTimer.Tick += (_, _) => OnClockTimerTick();
         _startupUpdateTimer.Interval = 5000;
         _startupUpdateTimer.Tick += async (_, _) =>
         {
@@ -284,6 +301,7 @@ internal sealed class WidgetForm : Form
         Opacity = EffectiveOpacity(_settings);
         ApplyClickThroughStyle();
         UpdateSystemTimer();
+        UpdateClockTimer();
         AdjustHeightForRowCount();
         Invalidate();
     }
@@ -320,6 +338,66 @@ internal sealed class WidgetForm : Form
             _systemTimer.Stop();
         }
     }
+
+    /// <summary>
+    /// 現在時刻タイマーの開始・停止を設定に合わせる。
+    /// 表示オフ・ウィジェット非表示・終了中は止める。
+    /// 秒表示のときだけ1秒間隔、そうでなければ次の分の変わり目まで待つ。
+    /// </summary>
+    private void UpdateClockTimer()
+    {
+        var shouldRun = _settings.ShowClock && Visible && !_exiting;
+        if (shouldRun)
+        {
+            _clockText = FormatClock(DateTime.Now);
+            ScheduleClockTimer();
+            if (!_clockTimerActive)
+            {
+                _clockTimerActive = true;
+                _clockTimer.Start();
+            }
+        }
+        else if (_clockTimerActive)
+        {
+            _clockTimerActive = false;
+            _clockTimer.Stop();
+        }
+    }
+
+    private void ScheduleClockTimer()
+    {
+        if (_settings.ShowClockSeconds)
+        {
+            _clockTimer.Interval = 1000;
+            return;
+        }
+
+        var now = DateTime.Now;
+        var msToNextMinute = (60 - now.Second) * 1000 - now.Millisecond + 50;
+        _clockTimer.Interval = Math.Clamp(msToNextMinute, 50, 60050);
+    }
+
+    private void OnClockTimerTick()
+    {
+        if (!_clockTimerActive || _exiting)
+        {
+            return;
+        }
+
+        var text = FormatClock(DateTime.Now);
+        if (text != _clockText)
+        {
+            _clockText = text;
+            Invalidate();
+        }
+
+        // 分表示では次の変わり目まで間隔を伸ばし直す。
+        ScheduleClockTimer();
+    }
+
+    private string FormatClock(DateTime now) => _settings.ShowClockSeconds
+        ? now.ToString("HH:mm:ss")
+        : now.ToString("HH:mm");
 
     private async Task DelayedSystemSampleAsync()
     {
@@ -390,10 +468,11 @@ internal sealed class WidgetForm : Form
         (_settings.ShowDualSense ? 32 : 0) |
         (_settings.ShowBluetooth ? 64 : 0);
 
-    /// <summary>描画する1行。残量テキスト／区切り線／使用率（バー付き）の3種。</summary>
+    /// <summary>描画する1行。残量テキスト／現在時刻／区切り線／使用率（バー付き）の4種。</summary>
     private enum RowKind
     {
         Text,
+        Clock,
         Divider,
         Usage,
     }
@@ -418,6 +497,7 @@ internal sealed class WidgetForm : Form
         (_settings.ShowXbox ? 1 : 0) +
         (_settings.ShowDualSense ? 1 : 0) +
         (_settings.ShowBluetooth ? Math.Max(1, _bluetoothLines.Count) : 0) +
+        (_settings.ShowClock ? 1 : 0) +
         SystemSectionRowCount();
 
     /// <summary>使用率セクションの行数（区切り線＋表示項目）。オフなら0。</summary>
@@ -449,24 +529,43 @@ internal sealed class WidgetForm : Form
         => r.Percent is not null || r.Band is not null || r.Wired
            || r.Connected == true;
 
+    /// <summary>通常行の高さ（px）。</summary>
+    private float LineHeight => _settings.FontSize * 1.45f;
+
+    /// <summary>現在時刻行の高さ（px）。個別の文字サイズに合わせる。</summary>
+    private float ClockLineHeight => _settings.EffectiveClockFontSize * 1.45f;
+
+    /// <summary>1行の高さ（px）。現在時刻行だけ個別サイズで計算する。</summary>
+    private float RowHeight(DisplayRow row) =>
+        row.Kind == RowKind.Clock ? ClockLineHeight : LineHeight;
+
+    /// <summary>表示内容全体の高さ（px）。</summary>
+    private int ContentHeight(List<DisplayRow> rows) =>
+        (int)Math.Round(rows.Sum(RowHeight));
+
     /// <summary>
-    /// 表示行数が変わったときだけ、増減した行数ぶん高さを調整する。
-    /// 手動リサイズした大きさ自体は尊重し、それ以外のときは触らない。
-    /// 行が無いときは案内1行ぶんとして数える。
+    /// 表示内容の高さが変わったときだけ、その増減ぶん高さを調整する。
+    /// 行数の増減に加え、文字サイズ（現在時刻の個別サイズ含む）の
+    /// 変更にも追従する。手動リサイズした大きさ自体は尊重し、
+    /// それ以外のときは触らない。行が無いときは案内1行ぶんとして数える。
     /// </summary>
     private void AdjustHeightForRowCount()
     {
-        var rows = Math.Max(1, VisibleRowCount());
-        var delta = rows - Math.Max(1, _lastVisibleRowCount);
+        var visibleRows = VisibleRows();
+        var rows = Math.Max(1, visibleRows.Count);
+        var contentHeight = Math.Max(
+            (int)Math.Round(LineHeight), ContentHeight(visibleRows));
+        var delta = contentHeight - _lastContentHeight;
         _lastVisibleRowCount = rows;
+        _lastContentHeight = contentHeight;
         _settings.SavedRowCount = rows;
+        _settings.SavedContentHeight = contentHeight;
         if (delta == 0)
         {
             return;
         }
 
-        var lineHeight = (int)Math.Round(_settings.FontSize * 1.45f);
-        Height = Math.Clamp(Height + delta * lineHeight, MinimumSize.Height, 600);
+        Height = Math.Clamp(Height + delta, MinimumSize.Height, 600);
         _settings.Height = Height;
     }
 
@@ -480,6 +579,13 @@ internal sealed class WidgetForm : Form
     private List<DisplayRow> VisibleRows()
     {
         var rows = new List<DisplayRow>();
+        if (_settings.ShowClock)
+        {
+            // タイマー未開始（起動直後など）でも現在時刻を出す。
+            var text = _clockText.Length > 0 ? _clockText : FormatClock(DateTime.Now);
+            rows.Add(new DisplayRow(RowKind.Clock, text,
+                Color.FromArgb(240, 240, 240)));
+        }
         void AddLine((string Text, Color Color) line)
             => rows.Add(new DisplayRow(RowKind.Text, line.Text, line.Color));
 
@@ -535,7 +641,7 @@ internal sealed class WidgetForm : Form
             }
         }
 
-        if (rows.Count == 0)
+        if (rows.Count == (_settings.ShowClock ? 1 : 0))
         {
             var anySelected = _settings.ShowInzone || _settings.ShowMayaX
                 || _settings.ShowScimitar || _settings.ShowRival3
@@ -628,6 +734,7 @@ internal sealed class WidgetForm : Form
         _settings.Save();
         // 隠れている間は使用率取得を止め、再表示で即座に取り直す。
         UpdateSystemTimer();
+        UpdateClockTimer();
         Log.Info(Visible ? "ウィジェットを表示しました" : "ウィジェットを隠しました（トレイ常駐は継続）");
     }
 
@@ -681,6 +788,7 @@ internal sealed class WidgetForm : Form
         _deviceChangeTimer.Stop();
         _deviceChangeFollowUpTimer.Stop();
         _systemTimer.Stop();
+        _clockTimer.Stop();
         _cts.Cancel();
         _tray.Visible = false;
         _tray.Dispose();
@@ -695,7 +803,10 @@ internal sealed class WidgetForm : Form
             _settings.Top = Top;
             _settings.Width = Width;
             _settings.Height = Height;
-            _settings.SavedRowCount = Math.Max(1, VisibleRowCount());
+            var visibleRows = VisibleRows();
+            _settings.SavedRowCount = Math.Max(1, visibleRows.Count);
+            _settings.SavedContentHeight = Math.Max(
+                (int)Math.Round(LineHeight), ContentHeight(visibleRows));
         }
     }
 
@@ -735,6 +846,7 @@ internal sealed class WidgetForm : Form
         }
 
         UpdateSystemTimer();
+        UpdateClockTimer();
 
         // 自動アップデートで退避した旧 exe（.old）は、新版が正常に
         // 表示できた後に消す。表示直後に消すと、万一この版が不安定な
@@ -1334,24 +1446,35 @@ internal sealed class WidgetForm : Form
 
         using var font = new Font("Yu Gothic UI", _settings.FontSize,
             FontStyle.Bold, GraphicsUnit.Pixel);
+        using var clockFont = new Font("Yu Gothic UI",
+            _settings.EffectiveClockFontSize,
+            FontStyle.Bold, GraphicsUnit.Pixel);
         var rows = VisibleRows();
-        var lineHeight = _settings.FontSize * 1.45f;
-        var totalHeight = lineHeight * rows.Count;
+        var lineHeight = LineHeight;
+        var totalHeight = rows.Sum(RowHeight);
         var y = Math.Max(4f, (Height - totalHeight) / 2f);
         foreach (var row in rows)
         {
+            var rowHeight = RowHeight(row);
             switch (row.Kind)
             {
                 case RowKind.Divider:
                     using (var pen = new Pen(Color.FromArgb(80, 80, 92)))
                     {
-                        var midY = y + lineHeight / 2f;
+                        var midY = y + rowHeight / 2f;
                         g.DrawLine(pen, 12f, midY, Width - 12f, midY);
                     }
 
                     break;
                 case RowKind.Usage:
                     DrawUsageRow(g, font, row, y, lineHeight);
+                    break;
+                case RowKind.Clock:
+                    using (var brush = new SolidBrush(row.Color))
+                    {
+                        g.DrawString(row.Text, clockFont, brush, 12f, y);
+                    }
+
                     break;
                 default:
                     using (var brush = new SolidBrush(row.Color))
@@ -1362,7 +1485,7 @@ internal sealed class WidgetForm : Form
                     break;
             }
 
-            y += lineHeight;
+            y += rowHeight;
         }
 
         // 右下のリサイズグリップ（目印）

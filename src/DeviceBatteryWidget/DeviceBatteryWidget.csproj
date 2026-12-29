@@ -11,7 +11,7 @@
     <LangVersion>latest</LangVersion>
     <!-- バージョン。リリース時はタグ（v1.4.0 等）から workflow が上書きする。
          ここはローカルビルド時の既定値で、アップデート確認の比較に使う。 -->
-    <Version>1.4.1</Version>
+    <Version>1.5.0</Version>
     <AssemblyName>DeviceBatteryWidget</AssemblyName>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <RootNamespace>DeviceBatteryWidget</RootNamespace>

@@ -47,6 +47,8 @@ internal sealed class HistoryForm : Form
         Text = "残量履歴";
         Icon = AppIcon.Load();
         StartPosition = FormStartPosition.CenterScreen;
+        // 設計時の基準DPIを明示（設定ウィンドウと同じ理由）。
+        AutoScaleDimensions = new SizeF(96f, 96f);
         AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(900, 560);
         MinimumSize = new Size(640, 420);

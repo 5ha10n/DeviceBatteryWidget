@@ -110,6 +110,27 @@ internal sealed class Settings
     public bool HideDisconnected { get; set; } = true;
 
     /// <summary>
+    /// 現在時刻を残量行の一番上に表示するか。
+    /// 既定 OFF（既存ユーザーの見た目を変えないため）。
+    /// </summary>
+    public bool ShowClock { get; set; }
+
+    /// <summary>現在時刻に秒まで表示するか（HH:mm:ss）。既定 OFF（HH:mm）。</summary>
+    public bool ShowClockSeconds { get; set; }
+
+    /// <summary>
+    /// 現在時刻だけの文字サイズ（px、8〜48）。
+    /// 0 は未指定で、残量行と同じ文字サイズ（FontSize）に追従する
+    /// （既存ユーザーの見た目を変えないため）。設定画面でスライダーを
+    /// 動かすと、その値が個別サイズとして保存される。
+    /// </summary>
+    public int ClockFontSize { get; set; }
+
+    /// <summary>実際に使う現在時刻の文字サイズ（px）。</summary>
+    public int EffectiveClockFontSize =>
+        ClockFontSize > 0 ? Math.Clamp(ClockFontSize, 8, 48) : FontSize;
+
+    /// <summary>
     /// CPU / GPU / メモリ使用率を残量行の下（区切り線の下）に表示するか。
     /// 既定 OFF（新規・既存インストールとも。設定でオンにしたときだけ出る）。
     /// オフの間は使用率の取得自体を行わない。
@@ -192,6 +213,14 @@ internal sealed class Settings
     /// </summary>
     public int SavedRowCount { get; set; }
 
+    /// <summary>
+    /// Height を保存した時点の表示内容の高さ（px）。
+    /// 現在時刻だけ文字サイズが違う場合、行数だけでは高さの増減を
+    /// 計算できないため、内容の高さそのものを覚えておく。
+    /// 0 は未記録（旧バージョンの設定ファイル）。
+    /// </summary>
+    public int SavedContentHeight { get; set; }
+
     /// <summary>表示状態の記録。起動時は常に出すため、次回起動の表示可否には使わない。</summary>
     public bool Visible { get; set; } = true;
 
@@ -246,6 +275,9 @@ internal sealed class Settings
         DeviceOrder = NormalizedDeviceOrder().ToList();
         OpacityPercent = Math.Clamp(OpacityPercent, 5, 100);
         FontSize = Math.Clamp(FontSize, 10, 40);
+        ClockFontSize = ClockFontSize <= 0
+            ? 0
+            : Math.Clamp(ClockFontSize, 8, 48);
         LowBatteryThreshold = Math.Clamp(LowBatteryThreshold, 5, 50);
         SystemMonitorIntervalSeconds = SystemMonitorIntervalSeconds switch
         {

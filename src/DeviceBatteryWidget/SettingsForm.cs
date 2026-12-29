@@ -34,14 +34,41 @@ internal sealed class SettingsForm : Form
         MaximizeBox = false;
         MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
+        // 設計時の基準DPI（96 = 100%）を明示する。明示しないと
+        // 起動時のシステムDPIが基準になってしまい、スケーリングの
+        // 異なるモニター（4K 150% / ウルトラワイド 100% 等）で
+        // 開いたときにレイアウトの比率が崩れる。
+        // PerMonitorV2 自体は Program.cs で有効化済み。
+        AutoScaleDimensions = new SizeF(96f, 96f);
         AutoScaleMode = AutoScaleMode.Dpi;
-        // ラベルが切れないよう十分な幅を取り、高さは画面に収まる範囲で
-        // 内容に合わせる（収まらない環境ではスクロールで対応）。
-        var workingArea = Screen.PrimaryScreen?.WorkingArea
-            ?? new Rectangle(0, 0, 1280, 800);
-        ClientSize = new Size(560, Math.Min(900, workingArea.Height - 60));
-        MinimumSize = new Size(480, 480);
+        // サイズは論理ピクセル（100%換算）で指定し、実際の
+        // スケーリングは AutoScale に任せる。作業領域（物理ピクセル）
+        // と混ぜて計算すると、高DPI環境で高さを取りすぎる。
+        // 動作セクションの2列チェックボックス（右列の
+        // 「クリック透過（マウス操作を受け付けない）」が最長）が
+        // スクロールバー表示時でも途切れない幅にする。
+        // 画面に収まらない場合は OnLoad / OnDpiChanged で
+        // 作業領域に合わせて縮める（中身はスクロールで対応）。
+        ClientSize = new Size(620, 900);
+        MinimumSize = new Size(560, 480);
         Font = new Font("Yu Gothic UI", 10f);
+
+        // 閉じるボタンはスクロール領域の外（固定フッター）に置く。
+        // スクロール内に入れると、TableLayoutPanel の下部余白が
+        // スクロール範囲に数えられず、最下部までスクロールしても
+        // ボタンが見切れてしまうため。
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2,
+            Margin = new Padding(0),
+            Padding = new Padding(0),
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        Controls.Add(root);
 
         var layout = new TableLayoutPanel
         {
@@ -49,15 +76,36 @@ internal sealed class SettingsForm : Form
             ColumnCount = 1,
             Padding = new Padding(20, 16, 20, 16),
             AutoScroll = true,
+            Margin = new Padding(0),
         };
         layout.ColumnStyles.Add(
             new ColumnStyle(SizeType.Percent, 100f));
-        Controls.Add(layout);
+        root.Controls.Add(layout, 0, 0);
 
         AddSection(layout, "表示する機器（並び順）");
         AddDeviceList(layout);
         AddCheckBox(layout, "未接続の機器は非表示にする",
             settings.HideDisconnected, v => settings.HideDisconnected = v);
+
+        AddSection(layout, "現在時刻");
+        var clockMaster = AddCheckBox(layout,
+            "現在時刻を表示する（初期値: オフ）",
+            settings.ShowClock, v => settings.ShowClock = v);
+        var clockSeconds = AddCheckBox(layout, "秒まで表示する",
+            settings.ShowClockSeconds, v => settings.ShowClockSeconds = v,
+            indent: true);
+        // 時刻だけの文字サイズ。未指定（0）の間は残量行と同じサイズに
+        // 追従するので、スライダーの初期位置は現在の実効サイズ。
+        var clockFontSize = AddSlider(layout, "時刻の文字サイズ",
+            settings.EffectiveClockFontSize, 8, 48, "px",
+            v => settings.ClockFontSize = v);
+        void UpdateClockControls()
+        {
+            clockSeconds.Enabled = clockMaster.Checked;
+            clockFontSize.Enabled = clockMaster.Checked;
+        }
+        clockMaster.CheckedChanged += (_, _) => UpdateClockControls();
+        UpdateClockControls();
 
         AddSection(layout, "CPU / GPU / メモリ使用率");
         var systemMaster = AddCheckBox(layout,
@@ -101,8 +149,9 @@ internal sealed class SettingsForm : Form
             Margin = new Padding(0),
             Padding = new Padding(0),
         };
-        actionGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
-        actionGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+        // 右列のラベルの方が長いので、右を少し広く取る。
+        actionGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45f));
+        actionGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55f));
         layout.Controls.Add(actionGrid);
         AddCheckBox(actionGrid, "常に最前面に表示する", settings.AlwaysOnTop,
             v => settings.AlwaysOnTop = v);
@@ -156,16 +205,92 @@ internal sealed class SettingsForm : Form
         };
         layout.Controls.Add(version);
 
+        // スクロール最下部で最後の行（バージョン表示）が
+        // 見切れないよう、余白分の空き行を末尾に入れる。
+        // Padding の下部だけではスクロール範囲に数えられない。
+        layout.Controls.Add(new Label
+        {
+            AutoSize = false,
+            Height = 16,
+            Margin = new Padding(0),
+        });
+
+        var footer = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.RightToLeft,
+            WrapContents = false,
+            AutoSize = true,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0),
+            Padding = new Padding(20, 10, 20, 14),
+        };
         var close = new Button
         {
             Text = "閉じる",
             Width = 100,
-            Margin = new Padding(0, 16, 0, 0),
+            Height = 32,
+            Margin = new Padding(0),
         };
         close.Click += (_, _) => Close();
-        layout.Controls.Add(close);
+        footer.Controls.Add(close);
+        root.Controls.Add(footer, 0, 1);
 
         _loading = false;
+    }
+
+    protected override void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
+        ClampToWorkingArea(adjustLocation: true);
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        // 別モニターへ移動してスケーリングが変わったとき、
+        // 再スケール後のサイズが作業領域からはみ出さないようにする。
+        // フッターは固定配置なので、縮めても閉じるボタンは切れない。
+        base.OnDpiChanged(e);
+        // ドラッグ中の移動を邪魔しないよう、位置は寄せず
+        // サイズだけ作業領域に収める。
+        ClampToWorkingArea(adjustLocation: false);
+    }
+
+    /// <summary>
+    /// 表示先モニターの作業領域（タスクバーを除く範囲）に
+    /// ウィンドウ全体が収まるよう、必要なら縮めて位置を寄せる。
+    /// </summary>
+    private void ClampToWorkingArea(bool adjustLocation)
+    {
+        var workingArea = Screen.FromControl(this).WorkingArea;
+        var maxWidth = Math.Max(320, workingArea.Width - 16);
+        var maxHeight = Math.Max(320, workingArea.Height - 16);
+        if (Width <= maxWidth && Height <= maxHeight
+            && (!adjustLocation || workingArea.Contains(Bounds)))
+        {
+            return;
+        }
+
+        // MinimumSize（スケール済み）が作業領域より大きい環境では、
+        // 縮められるよう最小サイズの方を作業領域に合わせる。
+        if (MinimumSize.Width > maxWidth || MinimumSize.Height > maxHeight)
+        {
+            MinimumSize = new Size(
+                Math.Min(MinimumSize.Width, maxWidth),
+                Math.Min(MinimumSize.Height, maxHeight));
+        }
+
+        Size = new Size(
+            Math.Min(Width, maxWidth), Math.Min(Height, maxHeight));
+        if (!adjustLocation)
+        {
+            return;
+        }
+
+        Location = new Point(
+            Math.Clamp(Location.X, workingArea.Left,
+                Math.Max(workingArea.Left, workingArea.Right - Width)),
+            Math.Clamp(Location.Y, workingArea.Top,
+                Math.Max(workingArea.Top, workingArea.Bottom - Height)));
     }
 
     /// <summary>機器キーから表示名・表示可否の読み書きを引く。</summary>
@@ -337,7 +462,7 @@ internal sealed class SettingsForm : Form
         return row;
     }
 
-    private void AddSlider(TableLayoutPanel layout, string label, int value,
+    private Control AddSlider(TableLayoutPanel layout, string label, int value,
         int min, int max, string unit, Action<int> apply)
     {
         var row = new TableLayoutPanel
@@ -380,6 +505,7 @@ internal sealed class SettingsForm : Form
         row.Controls.Add(caption);
         row.Controls.Add(slider);
         layout.Controls.Add(row);
+        return row;
     }
 
     /// <summary>
